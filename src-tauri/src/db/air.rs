@@ -135,6 +135,33 @@ pub struct LobbyScoreSave {
     pub miss: Option<i64>,
 }
 
+/// Привязка матча к лобби и его состояние — то, по чему опрос решает,
+/// продолжать ли работу. Живёт здесь, а не в поллере: поллер не должен
+/// знать ни про экраны, ни про то, кто его запустил.
+pub fn binding(conn: &Connection, match_id: i64) -> Result<(Option<i64>, String)> {
+    Ok(conn.query_row(
+        "SELECT lobby_id, status FROM matches WHERE id = ?1",
+        params![match_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+/// Матчи, которые прямо сейчас идут с привязанным лобби. Нужны на старте
+/// приложения: статистика турнира не должна зависеть от того, открыт ли экран
+/// матча и не забыл ли организатор нажать «привязать» ещё раз.
+pub fn active_lobbies(conn: &Connection) -> Result<Vec<(i64, i64)>> {
+    let mut st = conn.prepare(
+        "SELECT id, lobby_id FROM matches
+          WHERE lobby_id IS NOT NULL AND status <> 'finished'",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// Сохранить завершённую игру. Повторный вызов с тем же `game_id` —
 /// ничего не меняет: поллер перечитывает одно и то же событие лобби
 /// несколько раз, записать скоры дважды он не имеет права.
@@ -241,4 +268,3 @@ pub fn save_profile(conn: &Connection, profile: &OsuProfile) -> Result<()> {
     )?;
     Ok(())
 }
-

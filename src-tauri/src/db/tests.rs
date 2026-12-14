@@ -75,6 +75,7 @@ fn map(id: i64, artist: &str, title: &str, stars: f64) -> Beatmap {
         fm_mods: vec![],
         skillsets: vec![],
         labels: vec![],
+        set_difficulty_ids: Vec::new(),
         set_count: None,
             set_stars_min: None,
             set_stars_max: None,
@@ -124,6 +125,28 @@ fn get_returns_mods_and_skillsets() {
     assert_eq!(got.mods.len(), 2);
     assert_eq!(got.skillsets.len(), 1);
     assert!(got.skillsets[0].suggested);
+}
+
+#[test]
+fn set_filters_keep_bulk_actions_and_picker_on_matching_difficulties() {
+    let conn = db();
+    for (id, tag) in [(1, "HD"), (2, "HD"), (3, "HR")] {
+        let mut m = map(id, "A", "Song", 3.0 + id as f64);
+        m.beatmapset_id = Some(7);
+        m.mods = vec![tag.into()];
+        beatmaps::upsert(&conn, &m).unwrap();
+    }
+    let f = LibraryFilter { mods: vec!["HD".into()], ..Default::default() };
+    let rows = beatmaps::list(&conn, &f, 0, 50).unwrap();
+    assert_eq!(rows.total, 1);
+    let mut ids = rows.items[0].set_difficulty_ids.clone();
+    ids.sort();
+    assert_eq!(ids, vec![1, 2]);
+    let picks = beatmaps::list_difficulties(&conn, &f, 0, 1).unwrap();
+    assert_eq!(picks.total, 2);
+    assert_eq!(picks.items[0].mods, vec!["HD"]);
+    let next = beatmaps::list_difficulties(&conn, &f, 1, 1).unwrap();
+    assert_ne!(picks.items[0].beatmap_id, next.items[0].beatmap_id);
 }
 
 #[test]
@@ -803,6 +826,22 @@ fn builtin_templates_are_seeded_once() {
 }
 
 #[test]
+fn series_binding_assigns_maps_only_to_the_right_tournament() {
+    let conn = db();
+    let t = tournaments::create(&conn, "Cup", 8, 2).unwrap();
+    let s = series::create(&conn, "Series", "tournament").unwrap();
+    let p = pools::create(&conn, "Round", None).unwrap();
+    series::add_pool(&conn, s, p).unwrap();
+    series::set_tournament(&conn, s, Some(t)).unwrap();
+    assert_eq!(tournaments::get(&conn, t).unwrap().pool_ids, vec![p]);
+    let other = series::create(&conn, "Other", "tournament").unwrap();
+    let q = pools::create(&conn, "Other map", None).unwrap();
+    series::add_pool(&conn, other, q).unwrap();
+    assert!(series::set_tournament(&conn, other, Some(t)).is_err());
+    assert_eq!(tournaments::get(&conn, t).unwrap().pool_ids, vec![p]);
+}
+
+#[test]
 fn series_binds_to_one_tournament() {
     let conn = db();
     let t1 = tournaments::create(&conn, "Кубок осени", 8, 2).unwrap();
@@ -938,6 +977,31 @@ fn lobby_games_feed_player_profile_idempotently() {
     let c = players::create(&conn, "Cy", None, None).unwrap();
     let stats = players::stats(&conn, c).unwrap();
     assert_eq!(stats.lobby_maps, 0);
+
+    // Турнирный профиль: карточка показывает не только счётчики, но и сами
+    // карты турнира — с точностью, местом в игре и модами.
+    let stats = players::stats(&conn, a.id).unwrap();
+    assert_eq!(stats.lobby_best_accuracy, Some(0.987));
+    assert_eq!(stats.lobby_best_combo, Some(412));
+    assert_eq!(stats.lobby_recent.len(), 1);
+    assert_eq!(stats.lobby_recent[0].place, 1);
+    assert_eq!(stats.lobby_recent[0].players, 2);
+    assert_eq!(
+        stats.lobby_recent[0].title.as_deref(),
+        Some("artist — title [Insane]")
+    );
+    assert!(stats.lobby_recent[0].passed);
+
+    // Наблюдатель со своим профилем не играл в этом матче.
+    let spectator = players::create(&conn, "Observer", Some(1010), None).unwrap();
+    let mut extra = game.clone();
+    extra.game_id += 1;
+    extra.scores[0].osu_user_id = Some(1010);
+    crate::db::air::save_lobby_game(&conn, match_id, &extra).unwrap();
+    assert_eq!(players::stats(&conn, spectator).unwrap().lobby_maps, 0);
+    crate::db::air::set_lobby(&conn, match_id, Some(10000)).unwrap();
+    crate::db::air::set_lobby(&conn, match_id, None).unwrap();
+    assert_eq!(players::stats(&conn, a.id).unwrap().lobby_maps, 1);
 }
 
 #[test]

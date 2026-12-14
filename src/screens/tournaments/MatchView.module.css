@@ -395,6 +395,26 @@
 .lobbyId {
   font-family: var(--mono);
   color: var(--txt2);
+  text-decoration: underline dotted;
+}
+
+/* Состояние сбора статистики: «привязал и ничего не происходит» перестаёт
+   быть загадкой — видно, читается лобби сейчас или уже нет. */
+.lobbyState {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.lobbyLive {
+  color: var(--green, #7ed957);
+  border-color: currentColor;
+}
+
+.lobbyIdle {
+  color: var(--txt3);
+  border-color: var(--line, #2c3038);
 }
 
 .lobbyLink {

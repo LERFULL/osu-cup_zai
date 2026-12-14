@@ -155,6 +155,8 @@ export function MatchView({ id, onClose }: Props) {
   const [prize, setPrize] = useState<PrizeView | null>(null);
   const [menu, setMenu] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** Идёт ли сбор статистики из лобби. Привязка и опрос — одно действие. */
+  const [polling, setPolling] = useState(false);
 
   /**
    * Эфир идёт. Панель встаёт рядом с судейством, потому что хост судит здесь,
@@ -196,6 +198,7 @@ export function MatchView({ id, onClose }: Props) {
       } catch {
         setPrize(null);
       }
+      setPolling(await ipc.lobbyRunning(id).catch(() => false));
     } catch (e) {
       setError(String(e));
     }
@@ -499,7 +502,8 @@ export function MatchView({ id, onClose }: Props) {
 
           {/* Лобби нужно эфиру: без него он покажет счёт по картам, но без
               очков, точности и комбо. Матчу оно не нужно вовсе, поэтому поле
-              необязательное и стоит одной строкой. */}
+              необязательное и стоит одной строкой. Привязка сразу включает
+              сбор статистики — отдельной кнопки «начать опрос» нет. */}
           <div className={s.lobby}>
             <span className={s.lobbyLabel}>Лобби osu!</span>
             {state.lobbyId === null ? (
@@ -508,7 +512,7 @@ export function MatchView({ id, onClose }: Props) {
                 type="button"
                 onClick={() => {
                   const raw = window.prompt(
-                    'Ссылка на мультиплеерный матч или его номер. Эфир возьмёт оттуда очки, точность и комбо.',
+                    'Ссылка на мультиплеерный матч или его номер. Статистика карт пойдёт в турнирный профиль игроков.',
                   );
                   if (raw === null) return;
                   const found = matchLobbyId(raw);
@@ -526,15 +530,24 @@ export function MatchView({ id, onClose }: Props) {
               </button>
             ) : (
               <>
-                <span className={s.lobbyId}>{state.lobbyId}</span>
                 <a
-                  className={s.lobbyLink}
+                  className={s.lobbyId}
                   href={`https://osu.ppy.sh/community/matches/${state.lobbyId}`}
                   target="_blank"
                   rel="noreferrer"
                 >
-                  открыть
+                  {state.lobbyId}
                 </a>
+                <span
+                  className={[s.lobbyState, polling ? s.lobbyLive : s.lobbyIdle].join(' ')}
+                  title={
+                    polling
+                      ? 'Приложение читает события лобби и пишет статистику карт в профили игроков'
+                      : 'Привязка есть, но опрос не идёт: матч ещё не начат или уже завершён'
+                  }
+                >
+                  {polling ? 'собираю' : 'не собираю'}
+                </span>
                 <button
                   className={s.lobbyLink}
                   type="button"

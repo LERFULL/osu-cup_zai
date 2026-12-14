@@ -468,6 +468,15 @@
   background: var(--line);
 }
 
+/* Пояснение к разделу: две статистики рядом, и разницу надо назвать
+   словами, иначе карточка читается как одна куча чисел. */
+.divideNote {
+  flex: 0 1 auto;
+  color: var(--txt3);
+  font-size: 11px;
+  font-style: normal;
+}
+
 /* Блок лобби-статистики внутри турнирного профиля. */
 .lobby {
   margin-top: 14px;
@@ -487,6 +496,72 @@
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+
+/* Карты лобби: строка на карту, место слева. Это и есть турнирная
+   статистика — то, чего нет в профиле osu!. */
+.maps {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 12px;
+}
+
+.mapRow {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto 62px 44px;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 11.5px;
+}
+
+.mapPlace {
+  color: var(--txt3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  text-align: right;
+}
+
+.mapWon {
+  color: var(--green, #7ed957);
+  font-weight: 700;
+}
+
+.mapTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mapMods {
+  color: var(--txt3);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.mapAcc {
+  color: var(--txt2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.mapMiss {
+  color: var(--txt3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  text-align: right;
+}
+
+.mapsNote {
+  margin-top: 5px;
+  color: var(--txt3);
+  font-size: 10.5px;
 }
 
 .label {

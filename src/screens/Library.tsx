@@ -62,43 +62,17 @@ export default function Library() {
   // Точка отсчёта для выделения диапазона по Shift.
   const anchor = useRef<number | null>(null);
 
-  const { items, total, loading, error, loadMore, patch, drop, reload } = useBeatmapPages(filter);
+  const { items, total, loading, error, loadMore, reload } = useBeatmapPages(filter);
 
   // Развёрнутые наборы и их сложности. Сложности тянутся один раз на набор:
   // в схлопнутом списке их нет, а лезть за ними при каждом рендере незачем.
   const [spread, setSpread] = useState<ReadonlySet<number>>(new Set());
   const [kids, setKids] = useState<Readonly<Record<number, Beatmap[]>>>({});
 
-  /**
-   * Выделение и массовые действия оперируют наборами. Одна карта = один
-   * объект: отметив строку, человек имеет в виду весь набор, поэтому
-   * выбранная сложность раскрывается в id всех сложностей набора.
-   * Раскрываются лениво и кешируются — как и для показа сложностей.
-   */
-  const [bulkIds, setBulkIds] = useState<number[]>([]);
-  useEffect(() => {
-    let alive = true;
-    void (async () => {
-      const out: number[] = [];
-      for (const id of picked) {
-        const m = items.find((x) => x.beatmapId === id);
-        if (m === undefined) continue;
-        const set = m.beatmapsetId;
-        if (set === null || (m.setCount ?? 1) <= 1) {
-          out.push(id);
-          continue;
-        }
-        const list = kids[set] ?? (await ipc.getSetDifficulties(set));
-        if (!alive) return;
-        if (kids[set] === undefined) setKids((prev) => ({ ...prev, [set]: list }));
-        out.push(...list.map((k) => k.beatmapId));
-      }
-      setBulkIds(out);
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [picked, items, kids]);
+  // Дочерние строки — просмотр, а не самостоятельные объекты выделения.
+  // Идентификаторы приходят с той же страницы, без гонки с догрузкой набора.
+  const selected = items.filter((m) => picked.has(m.beatmapId));
+  const bulkIds = selected.flatMap((m) => m.setDifficultyIds ?? [m.beatmapId]);
 
   // Плоский список строк: сложности развёрнутого набора встают сразу под ним.
   // Виртуализатору нужен именно плоский, иначе он не посчитает высоту.
@@ -109,7 +83,7 @@ export default function Library() {
       const set = m.beatmapsetId;
       if (set === null || !spread.has(set)) continue;
       for (const k of kids[set] ?? []) {
-        if (k.beatmapId !== m.beatmapId) out.push({ map: k, child: true });
+        if (m.setDifficultyIds?.includes(k.beatmapId)) out.push({ map: k, child: true });
       }
     }
     return out;
@@ -171,7 +145,7 @@ export default function Library() {
     if (next.kind === 'untagged') {
       // Системный раздел и коллекция — разные места: вместе они бы
       // показывали пересечение, которого пользователь не просил.
-      setFilter({ collectionId: null, noMods: true });
+      setFilter({ collectionId: null, noMods: true, mods: [] });
       return;
     }
     if (next.kind === 'all') {
@@ -243,7 +217,7 @@ export default function Library() {
         const [a, b] = from < index ? [from, index] : [index, from];
         for (let i = a; i <= b; i++) {
           const r = shown[i];
-          if (r) next.add(r.map.beatmapId);
+          if (r && !r.child) next.add(r.map.beatmapId);
         }
         return next;
       }
@@ -276,12 +250,13 @@ export default function Library() {
     let last = index;
 
     const apply = (to: number) => {
+      const start = last;
       setPicked((prev) => {
         const next = new Set(prev);
-        const [a, b] = last < to ? [last, to] : [to, last];
+        const [a, b] = start < to ? [start, to] : [to, start];
         for (let i = a; i <= b; i++) {
           const r = shown[i];
-          if (!r) continue;
+          if (!r || r.child) continue;
           if (adding) next.add(r.map.beatmapId);
           else next.delete(r.map.beatmapId);
         }
@@ -315,13 +290,19 @@ export default function Library() {
     window.addEventListener('pointercancel', up);
   }
 
-  async function removePicked() {
-    await ipc.deleteBeatmaps(bulkIds);
-    drop(bulkIds);
-    setPicked(new Set());
-    anchor.current = null;
-    await refreshCollections();
+  async function refreshRows() {
+    clearPicked();
+    setSpread(new Set());
+    setKids({});
+    await reload();
+    await Promise.all([refreshCollections(), refreshUntagged()]);
     bumpSummary();
+  }
+
+  async function removePicked() {
+    if (!window.confirm(`Удалить из библиотеки: ${maps(selected.length)} (сложностей: ${bulkIds.length})?`)) return;
+    await ipc.deleteBeatmaps(bulkIds);
+    await refreshRows();
   }
 
   function clearPicked() {
@@ -338,45 +319,10 @@ export default function Library() {
       : `«${displayTitle(map)} [${map.version}]»`;
     if (!window.confirm(`Убрать ${what} из библиотеки?`)) return;
 
-    const ids =
-      whole && map.beatmapsetId !== null
-        ? (kids[map.beatmapsetId] ?? (await ipc.getSetDifficulties(map.beatmapsetId))).map(
-            (k) => k.beatmapId,
-          )
-        : [map.beatmapId];
-
+    const ids = map.setDifficultyIds ?? [map.beatmapId];
     await ipc.deleteBeatmaps(ids);
-    if (opened === map.beatmapId) setOpened(null);
-
-    const set = map.beatmapsetId;
-    if (set !== null && kids[set] !== undefined) {
-      setKids((prev) => ({
-        ...prev,
-        [set]: (prev[set] ?? []).filter((k) => !ids.includes(k.beatmapId)),
-      }));
-    }
-
-    // Строка представляет весь набор: удалив её, пересчитываем список —
-    // и удалять сложность, которой больше нет, нельзя.
-    if (whole) await reload();
-    else drop(ids);
-
-    await refreshCollections();
-    bumpSummary();
-  }
-
-  /**
-   * Правка карты из карточки. В «Без мод-тегов» карта, которой только что
-   * проставили тег, этому месту уже не принадлежит — убираем её из списка
-   * сразу, а не по возвращении на экран.
-   */
-  function tagged(map: Beatmap) {
-    if (untagged && map.mods.length > 0) {
-      drop([map.beatmapId]);
-      if (opened === map.beatmapId) setOpened(null);
-    } else {
-      patch(map);
-    }
+    if (opened !== null && ids.includes(opened)) setOpened(null);
+    await refreshRows();
   }
 
   // ─────────────────────────────────────────────────── список карт
@@ -456,11 +402,11 @@ export default function Library() {
           onClick={() => {
             // Выделить всё, что сейчас на экране: протягивание по строкам
             // на сотне карт — это всё же работа.
-            setPicked(new Set(shown.map((r) => r.map.beatmapId)));
+            setPicked(new Set(items.map((m) => m.beatmapId)));
           }}
           title="Выделить все карты на экране"
         >
-          Выделить все
+          Выделить загруженные
         </Chip>
 
         {dirty ? (
@@ -559,13 +505,13 @@ export default function Library() {
                     {...(m.bpm !== null ? { bpm: m.bpm } : {})}
                     cover={coverUrl(m.coverPath)}
                     title={displayTitle(m)}
-                    version={multi ? `${extra} сложностей` : m.version}
+                    version={multi ? `${extra} сложн. · ${m.setStarsMin?.toFixed(2)}–${m.setStarsMax?.toFixed(2)}★` : m.version}
                     mod={m.mods[0] ?? 'NM'}
                     mods={m.mods}
                     untagged={m.mods.length === 0}
-                    selected={picked.has(m.beatmapId)}
+                    selected={!row.child && picked.has(m.beatmapId)}
                     opened={opened === m.beatmapId}
-                    checkbox
+                    checkbox={!row.child}
                     {...(!row.child && set !== null && extra > 1
                       ? {
                           expand: {
@@ -575,7 +521,7 @@ export default function Library() {
                           },
                         }
                       : {})}
-                    tools={
+                    tools={row.child ? null : (
                       <button
                         className={s.rowX}
                         onClick={() => void removeOne(m)}
@@ -585,10 +531,10 @@ export default function Library() {
                       >
                         ✕
                       </button>
-                    }
+                    )}
                     onToggleSelect={(shift) => togglePick(v.index, m.beatmapId, shift)}
                     onSweepSelect={(shift) => startSweep(v.index, m.beatmapId, shift)}
-                    onClick={() => setOpened(m.beatmapId)}
+                    onClick={() => multi && set !== null ? void toggleSpread(set) : setOpened(m.beatmapId)}
                   />
                 </div>
               );
@@ -597,19 +543,14 @@ export default function Library() {
         )}
       </div>
 
-      {picked.size > 0 ? (
+      {selected.length > 0 ? (
         <Bulk
-          ids={bulkIds.length > 0 ? bulkIds : [...picked]}
-          selected={shown.filter((r) => picked.has(r.map.beatmapId)).map((r) => r.map)}
+          ids={bulkIds}
+          selected={selected}
           collections={collections}
           here={here}
           onClear={clearPicked}
-          onChanged={async () => {
-            await reload();
-            await refreshCollections();
-            void refreshUntagged();
-            bumpSummary();
-          }}
+          onChanged={refreshRows}
           onDelete={removePicked}
         />
       ) : null}
@@ -628,23 +569,9 @@ export default function Library() {
         <Card
           beatmapId={opened}
           onClose={() => setOpened(null)}
-          onChanged={tagged}
-          onSaved={() => {
-            void refreshUntagged();
-            // Проставили теги — разбивка по модам в сводке уже другая.
-            bumpSummary();
-          }}
+          onSaved={() => void refreshRows()}
           onOpen={setOpened}
-          onDeleted={(ids) => {
-            drop(ids);
-            setPicked((prev) => {
-              const next = new Set(prev);
-              for (const id of ids) next.delete(id);
-              return next;
-            });
-            void refreshCollections();
-            bumpSummary();
-          }}
+          onDeleted={() => void refreshRows()}
         />
       ) : null}
     </div>

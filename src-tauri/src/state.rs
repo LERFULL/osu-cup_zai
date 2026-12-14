@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use tokio::sync::Notify;
 
 use crate::air::AirSlot;
+use crate::air::LobbySlot;
 use crate::cache::CoverCache;
 use crate::config::ConfigStore;
 use crate::db::Db;
@@ -27,6 +28,9 @@ pub struct AppState {
     /// Идущий эфир. Один на приложение: две трансляции одного турнира с одной
     /// машины — это два расходящихся состояния.
     pub air: AirSlot,
+    /// Опрос лобби — отдельно от эфира: статистика матча не должна зависеть
+    /// от того, идёт ли трансляция.
+    pub lobby: LobbySlot,
     pub db_path: PathBuf,
     pub data_dir: PathBuf,
 }
@@ -53,6 +57,7 @@ impl AppState {
             runner: RunnerGuard::default(),
             queue_notify: Notify::new(),
             air: AirSlot::default(),
+            lobby: LobbySlot::default(),
             db_path,
             data_dir,
         })

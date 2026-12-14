@@ -6,13 +6,20 @@ use std::sync::Arc;
 use tauri::{AppHandle, State};
 
 use crate::air::state::{AirStatus, Layer};
-use crate::db::air as db;
+use crate::db::{self as dbroot, air as db};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
+/// Полный статус: эфир плюс опрос лобби, который живёт сам по себе.
+async fn full_status(state: &AppState) -> Result<AirStatus> {
+    let mut status = state.air.status().await?;
+    status.lobby = state.lobby.status().await;
+    Ok(status)
+}
+
 #[tauri::command]
 pub async fn air_status(state: State<'_, Arc<AppState>>) -> Result<AirStatus> {
-    state.air.status().await
+    full_status(&state).await
 }
 
 #[tauri::command]
@@ -22,12 +29,14 @@ pub async fn air_start(
     tournament_id: i64,
     tournament: String,
 ) -> Result<AirStatus> {
-    state.air.start(&app, tournament_id, tournament).await
+    state.air.start(&app, tournament_id, tournament).await?;
+    full_status(&state).await
 }
 
 #[tauri::command]
 pub async fn air_stop(state: State<'_, Arc<AppState>>) -> Result<AirStatus> {
-    state.air.stop().await
+    state.air.stop().await?;
+    full_status(&state).await
 }
 
 /// Новый кадр: стек слоёв целиком. Обычно слой один, при врезке два — врезка
@@ -53,33 +62,77 @@ pub async fn air_patch(
 
 // ─────────────────────────────────────────────────────────────────── лобби
 
-/// Поднимает опрос лобби. Опрос идёт, только пока матч идёт.
+/// Поднимает опрос лобби матча. Эфир для этого не нужен: статистика матча
+/// переживает и паузу в трансляции, и её отсутствие вовсе.
 #[tauri::command]
 pub async fn air_lobby_start(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     match_id: i64,
-    room_id: i64,
+    room_id: Option<i64>,
 ) -> Result<()> {
+    let bound = state.db.with(|conn| Ok(db::binding(conn, match_id)?))?;
+    let room = room_id.or(bound.0).ok_or_else(|| {
+        AppError::Other("У матча нет привязанного лобби — сначала вставь ссылку на матч".into())
+    })?;
     let inner = Arc::clone(&state);
-    state.air.lobby_start(&app, inner, match_id, room_id).await
+    state.lobby.start(&app, inner, match_id, room).await
 }
 
+/// Останавливает опрос. `match_id` — чтобы экран прошлого матча не гасил новый.
 #[tauri::command]
-pub async fn air_lobby_stop(state: State<'_, Arc<AppState>>) -> Result<()> {
-    state.air.lobby_stop().await
+pub async fn air_lobby_stop(
+    state: State<'_, Arc<AppState>>,
+    match_id: Option<i64>,
+) -> Result<()> {
+    state.lobby.stop(match_id).await
 }
 
 /// Номер лобби матча. Вводится один раз при старте матча, поле необязательное.
+///
+/// Привязка и опрос — одно действие: сохранили номер — поллер пошёл, сняли —
+/// остановился. Двух отдельных кнопок тут быть не должно, иначе организатор
+/// привязывает лобби и не понимает, почему статистика пустая.
 #[tauri::command]
 pub async fn set_match_lobby(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     id: i64,
     room_id: Option<i64>,
 ) -> Result<()> {
     state
         .db
-        .with_tx(|tx| Ok(db::set_lobby(tx, id, room_id)?))
+        .with_tx(|tx| Ok(db::set_lobby(tx, id, room_id)?))?;
+    match room_id {
+        Some(room) => {
+            // Завершённый матч читать незачем: результат уже в сетке.
+            let (_, status) = state.db.with(|conn| Ok(db::binding(conn, id)?))?;
+            if status != "finished" {
+                let inner = Arc::clone(&state);
+                state.lobby.start(&app, inner, id, room).await?;
+            }
+        }
+        None => state.lobby.stop(Some(id)).await?,
+    }
+    Ok(())
+}
+
+/// Идёт ли опрос по этому матчу. Экран матча показывает это одной строкой,
+/// чтобы «привязал и ничего не происходит» перестало быть загадкой.
+#[tauri::command]
+pub async fn lobby_running(state: State<'_, Arc<AppState>>, match_id: i64) -> Result<bool> {
+    Ok(state
+        .lobby
+        .status()
+        .await
+        .is_some_and(|l| l.match_id == match_id && l.polling))
+}
+
+/// Все матчи, у которых лобби привязано прямо сейчас: экран видит, что сбор
+/// статистики идёт, даже если матч начат в другой день.
+#[tauri::command]
+pub async fn active_lobbies(state: State<'_, Arc<AppState>>) -> Result<Vec<(i64, i64)>> {
+    state.db.with(|conn| Ok(dbroot::air::active_lobbies(conn)?))
 }
 
 // ──────────────────────────────────────────────── настройки и показы

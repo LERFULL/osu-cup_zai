@@ -25,14 +25,34 @@ pub fn run() {
         .setup(|app| {
             // База и кеш лежат в папке данных приложения, рядом с конфигом.
             let data_dir = app.path().app_data_dir()?;
-            let state = AppState::new(data_dir)?;
-            app.manage(Arc::new(state));
+            let state = Arc::new(AppState::new(data_dir)?);
+            app.manage(Arc::clone(&state));
 
             // Очередь загрузок живёт в базе: недокачанные пачки сами
             // докачиваются после перезапуска приложения.
             if let Err(e) = crate::import::revive_and_run(app.handle()) {
                 eprintln!("очередь загрузок не поднялась: {e}");
             }
+
+            // Лобби, привязанное ко вчерашнему матчу, продолжает собирать
+            // статистику после перезапуска: привязка — свойство матча, а не
+            // сессии экрана. Матч без привязки ничего не запускает.
+            let boot = Arc::clone(&state);
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let bound = boot
+                    .db
+                    .with(|conn| Ok(crate::db::air::active_lobbies(conn)?));
+                let Ok(list) = bound else {
+                    return;
+                };
+                for (match_id, room_id) in list {
+                    let _ = boot
+                        .lobby
+                        .start(&handle, Arc::clone(&boot), match_id, room_id)
+                        .await;
+                }
+            });
 
             Ok(())
         })
@@ -249,6 +269,8 @@ pub fn run() {
             commands::air::air_lobby_start,
             commands::air::air_lobby_stop,
             commands::air::set_match_lobby,
+            commands::air::active_lobbies,
+            commands::air::lobby_running,
             commands::air::air_config,
             commands::air::air_set_config,
             commands::air::air_shows,

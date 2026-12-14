@@ -61,6 +61,9 @@ pub struct Beatmap {
     /// Сколько сложностей внутри и какой у них разброс звёзд.
     #[serde(default)]
     pub set_count: Option<i64>,
+    /// Только попавшие в выдачу сложности: скрытые фильтром не затрагиваются.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_difficulty_ids: Vec<i64>,
     #[serde(default)]
     pub set_stars_min: Option<f64>,
     #[serde(default)]
@@ -893,6 +896,33 @@ pub struct PlayerStats {
     /// Среднее число промахов за карту.
     #[serde(default)]
     pub lobby_avg_miss: Option<f64>,
+    /// Лучшая точность за одну карту в лобби (0..1).
+    #[serde(default)]
+    pub lobby_best_accuracy: Option<f64>,
+    /// Лучшее комбо за карту.
+    #[serde(default)]
+    pub lobby_best_combo: Option<i64>,
+    /// Последние карты, сыгранные в привязанных лобби, новые сверху.
+    #[serde(default)]
+    pub lobby_recent: Vec<LobbyMap>,
+}
+
+/// Одна карта из лобби глазами игрока: турнирная статистика, а не профиль osu!.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LobbyMap {
+    pub game_id: i64,
+    pub title: Option<String>,
+    pub beatmap_id: Option<i64>,
+    pub mods: Vec<String>,
+    pub accuracy: Option<f64>,
+    /// Место в игре по очкам: 1 — первый.
+    pub place: i64,
+    /// Сколько человек играло эту карту.
+    pub players: i64,
+    pub passed: bool,
+    pub miss: Option<i64>,
+    pub combo: Option<i64>,
 }
 
 /// Расширенный профиль osu! для карточки игрока: всё, что отдаёт

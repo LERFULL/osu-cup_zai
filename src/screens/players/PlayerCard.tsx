@@ -375,13 +375,65 @@ export function PlayerCard({ id, onClose }: Props) {
                       />
                       <Stat
                         value={
+                          stats.lobbyBestAccuracy === null
+                            ? '—'
+                            : `${(stats.lobbyBestAccuracy * 100).toFixed(1)}%`
+                        }
+                        label="лучшая точность"
+                      />
+                      <Stat
+                        value={
                           stats.lobbyAvgMiss === null
                             ? '—'
                             : stats.lobbyAvgMiss.toFixed(1)
                         }
                         label="промахов за карту"
                       />
+                      <Stat
+                        value={
+                          stats.lobbyBestCombo === null
+                            ? '—'
+                            : stats.lobbyBestCombo.toLocaleString('ru-RU')
+                        }
+                        label="лучшее комбо"
+                      />
                     </div>
+
+                    {/* Сами карты: без них «средняя точность» ничего не говорит
+                        о том, как игрок провёл турнир. Место — по очкам внутри
+                        игры, его считает приложение. */}
+                    {stats.lobbyRecent.length > 0 ? (
+                      <div className={s.maps}>
+                        {stats.lobbyRecent.map((g) => (
+                          <div key={g.gameId} className={s.mapRow}>
+                            <span className={[s.mapPlace, g.place === 1 ? s.mapWon : null]
+                              .filter(Boolean)
+                              .join(' ')}>
+                              {g.place}
+                            </span>
+                            <span className={s.mapTitle} title={g.title ?? ''}>
+                              {g.title ?? 'без названия'}
+                            </span>
+                            <span className={s.mapMods}>
+                              {g.mods.length === 0 ? '' : g.mods.join(' ')}
+                            </span>
+                            <span className={s.mapAcc}>
+                              {g.accuracy === null
+                                ? g.passed
+                                  ? 'пройдена'
+                                  : 'фейл'
+                                : `${(g.accuracy * 100).toFixed(2)}%`}
+                            </span>
+                            <span className={s.mapMiss}>
+                              {g.miss === null ? '' : `${g.miss} ✕`}
+                            </span>
+                          </div>
+                        ))}
+                        <div className={s.mapsNote}>
+                          Последние {stats.lobbyRecent.length} из {stats.lobbyMaps} карт, новые сверху.
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
 
@@ -490,6 +542,9 @@ export function PlayerCard({ id, onClose }: Props) {
         {/* ── раздел: игровая статистика osu!, вторична по отношению к турнирам ── */}
         <div className={s.divide}>
           <span>Профиль osu!</span>
+          <em className={s.divideNote}>
+            это игра, а не турнир: pp и ранги не участвуют в сетке и в статистике выше
+          </em>
         </div>
 
         {/* ── герой: кто это на osu! и чего он стоит ── */}

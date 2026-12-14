@@ -21,6 +21,33 @@ const TEXT = '#F4F5F8';
 const MUTED = '#8A91A3';
 const MONO = '"IBM Plex Mono", ui-monospace, monospace';
 const SANS = '"Manrope Variable", system-ui, "Segoe UI", sans-serif';
+/**
+ * Шрифты для SVG-сетки. SVG, вставленный в `<img>`, — это отдельный документ:
+ * веб-шрифты страницы в нём недоступны, и «Manrope» там честно падает в
+ * системный. Поэтому для сетки берём только то, что есть на любой машине:
+ * иначе у организатора и у друга картинка набирается разными шрифтами.
+ */
+// Внутри атрибута SVG двойные кавычки недопустимы: они закрывают
+// `font-family="..."` и превращают весь SVG в мусор — тогда сетка вообще
+// не собирается в картинку. Поэтому здесь только одинарные.
+const SVG_SANS = "'Segoe UI', Arial, sans-serif";
+const SVG_MONO = "Consolas, 'Courier New', monospace";
+
+/**
+ * Дождаться веб-шрифтов перед рисованием.
+ *
+ * Canvas берёт шрифт на момент `fillText`: если строка рисуется до загрузки
+ * «Manrope», она молча ложится системным — и картинка отличается от той же
+ * картинки через секунду. Ошибку загрузки глотаем: рисовать надо всегда.
+ */
+async function fontsReady(): Promise<void> {
+  try {
+    const fonts = (document as unknown as { fonts?: { ready?: Promise<unknown> } }).fonts;
+    await fonts?.ready;
+  } catch {
+    // Нет Font Loading API — рисуем системным шрифтом, это не ошибка.
+  }
+}
 
 /** Цвет мод-тега — та же палитра, что в плашках слотов (tokens.css). */
 const MOD_HEX: Record<string, string> = {
@@ -36,6 +63,24 @@ const MOD_HEX: Record<string, string> = {
 /** Шапка «osu!cup · 2026»: имя турнира, если он известен, и текущий год. */
 function headLine(tournamentName: string | null): string {
   return `${tournamentName ?? 'osu!cup'} · ${new Date().getFullYear()}`;
+}
+
+/**
+ * Подпись под названием маппула: серия и раунд, если они есть.
+ *
+ * Картинку отправляют в чат от лица организатора, и по ней должно быть
+ * понятно, к какому турниру и раунду она относится. Раньше здесь всегда
+ * стояло «osu!cup · год» — на чужой машине, где имя турнира не передали,
+ * картинка выглядела как чужая.
+ */
+function poolSubtitle(pool: Pool, tournamentName: string | null): string {
+  const parts: string[] = [];
+  if (tournamentName !== null && tournamentName !== '') parts.push(tournamentName);
+  else if (pool.seriesName !== null && pool.seriesName !== '') parts.push(pool.seriesName);
+  else parts.push('osu!cup');
+  if (pool.seriesLabel !== null && pool.seriesLabel !== '') parts.push(pool.seriesLabel);
+  parts.push(String(new Date().getFullYear()));
+  return parts.join(' · ');
 }
 
 /** Загрузка картинки без TTL и без исключений: не вышло — null. */
@@ -148,6 +193,9 @@ const HEAD_H = 132;
  */
 export async function renderPoolImage(pool: Pool, tournamentName: string | null): Promise<Blob> {
   const rows = pool.slots;
+  // Шрифт должен быть загружен до первой строки: иначе на медленной машине
+  // картинка выйдет системным шрифтом, а на быстрой — фирменным.
+  await fontsReady();
   const height = HEAD_H + rows.length * (ROW_H + ROW_GAP) + PAD;
 
   const setIds = [
@@ -206,7 +254,7 @@ function drawPool(
   ctx.fillText(pool.name, PAD, 68);
   ctx.fillStyle = MUTED;
   ctx.font = `20px ${SANS}`;
-  ctx.fillText(headLine(tournamentName), PAD, 100);
+  ctx.fillText(poolSubtitle(pool, tournamentName), PAD, 100);
   ctx.fillStyle = LINE;
   ctx.fillRect(PAD, HEAD_H - 18, POOL_W - PAD * 2, 2);
 
@@ -224,6 +272,21 @@ function drawPool(
       ctx.fill();
       ctx.strokeStyle = LINE;
       ctx.stroke();
+      // Заглушка вместо пустого прямоугольника: на машине друга кеш обложек
+      // пуст, и картинка иначе приезжает рядом серых квадратов. Цвет мода
+      // и сам тег показывают, что строка живая, а не сломанная.
+      ctx.save();
+      roundRect(ctx, PAD, y, COVER_W, ROW_H, 8);
+      ctx.clip();
+      ctx.globalAlpha = 0.14;
+      ctx.fillStyle = MOD_HEX[slot.mod] ?? MUTED;
+      ctx.fillRect(PAD, y, COVER_W, ROW_H);
+      ctx.globalAlpha = 1;
+      ctx.font = `700 34px ${SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText(slot.mod, PAD + COVER_W / 2, y + ROW_H / 2 + 12);
+      ctx.textAlign = 'left';
+      ctx.restore();
     }
 
     const labelX = PAD + COVER_W + 24;
@@ -359,6 +422,17 @@ function esc(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+/**
+ * Укорачивание текста для SVG по числу символов.
+ *
+ * В SVG нет обрезки по ширине: длинный ник наезжает на счёт, а название
+ * турнира вылезает за полотно. Считать ширину там нечем, поэтому режем
+ * по длине — с запасом, который читается любым шрифтом.
+ */
+function clip(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}
+
 /** Название раунда — та же формула, что в BracketView. */
 function roundTitle(side: BracketSide, round: number, last: number): string {
   if (side === 'grand') return 'Гранд-финал';
@@ -384,14 +458,14 @@ export function bracketSvg(
 
   push(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" ` +
-      `font-family="${SANS.replace(/"/g, "'")}">`,
+      `font-family="${SVG_SANS}">`,
   );
   push(`<rect width="${width}" height="${height}" fill="${BG}"/>`);
 
   // Шапка: турнир и год.
   push(
     `<text x="${pad}" y="${pad + 30}" fill="${TEXT}" font-size="26" font-weight="700">` +
-      `${esc(bracket.name)}</text>`,
+      `${esc(clip(bracket.name, 48))}</text>`,
   );
   push(
     `<text x="${pad}" y="${pad + 58}" fill="${MUTED}" font-size="15">${esc(headLine(null))}</text>`,
@@ -445,7 +519,7 @@ export function bracketSvg(
 
     push(
       `<text x="${x + 12}" y="${rowY}" fill="${MUTED}" font-size="12" ` +
-        `font-family="${MONO.replace(/"/g, "'")}">${esc(seed)}</text>`,
+        `font-family="${SVG_MONO}">${esc(seed)}</text>`,
     );
 
     if (id === null) {
@@ -463,11 +537,11 @@ export function bracketSvg(
     push(`<rect x="${x + 44}" y="${rowY - 12}" width="3" height="16" fill="${color}"/>`);
     push(
       `<text x="${x + 56}" y="${rowY}" fill="${won ? TEXT : lost ? MUTED : TEXT}" ` +
-        `font-size="14"${won ? ' font-weight="700"' : ''}>${esc(nick)}</text>`,
+        `font-size="14"${won ? ' font-weight="700"' : ''}>${esc(clip(nick, 18))}</text>`,
     );
     push(
       `<text x="${x + COL_W - 12}" y="${rowY}" fill="${won ? TEXT : MUTED}" font-size="14" ` +
-        `text-anchor="end" font-family="${MONO.replace(/"/g, "'")}">${esc(score)}</text>`,
+        `text-anchor="end" font-family="${SVG_MONO}">${esc(score)}</text>`,
     );
   }
 }

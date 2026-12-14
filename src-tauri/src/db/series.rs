@@ -259,10 +259,20 @@ pub fn set_tournament(conn: &Connection, id: i64, tournament_id: Option<i64>) ->
             return Err(AppError::Other("Турнир не найден".into()));
         }
     }
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE series SET tournament_id = ?2 WHERE id = ?1",
         params![id, tournament_id],
     )?;
+    if changed == 0 {
+        return Err(AppError::Other("Серия не найдена".into()));
+    }
+    // Привязка и раскладка — одна транзакция команды. Пустая серия
+    // допустима: организатор заполнит её вручную и применит позже.
+    if let Some(tid) = tournament_id {
+        if !live_pool_ids(conn, id)?.is_empty() {
+            super::tournaments::add_series(conn, tid, id)?;
+        }
+    }
     Ok(())
 }
 

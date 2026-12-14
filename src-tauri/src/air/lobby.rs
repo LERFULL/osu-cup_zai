@@ -144,7 +144,19 @@ impl Cursor {
 
     /// Учитывает ответ: двигает границу и запоминает незакрытую игру.
     fn absorb(&mut self, dto: &MatchDto, games: &[(i64, bool)]) {
-        if let Some(latest) = dto.latest_event_id {
+        // Ответ приходит страницей: `latest_event_id` — это конец всей истории
+        // лобби, а не конец того, что нам отдали. Взять его за frontier значит
+        // перепрыгнуть события между последним увиденным и хвостом, и игры из
+        // этого промежутка не попадут в статистику никогда. Поэтому двигаемся
+        // по последнему реально увиденному событию, а на пустой странице —
+        // сразу к latest: пропускать там нечего.
+        let seen = dto.events.iter().map(|e| e.id).max();
+        if let Some(last) = seen {
+            self.high_water = Some(match self.high_water {
+                Some(had) => had.max(last),
+                None => last,
+            });
+        } else if let Some(latest) = dto.latest_event_id {
             self.high_water = Some(match self.high_water {
                 Some(had) => had.max(latest),
                 None => latest,
@@ -177,6 +189,22 @@ pub fn start(app: &AppHandle, state: Arc<AppState>, match_id: i64, room_id: i64)
         let mut failures: u32 = 0;
 
         while flag.load(Ordering::SeqCst) {
+            // Привязку могли снять или сменить, а матч — доиграть. Тогда опрос
+            // заканчивается сам: «половину матча собирал, потом перестал» —
+            // это нормальный конец привязки, а не сбой, который надо лечить
+            // повторным нажатием кнопки.
+            match state
+                .db
+                .with(|conn| Ok(crate::db::air::binding(conn, match_id)?))
+            {
+                Ok((bound, status)) => {
+                    if bound != Some(room_id) || status == "finished" {
+                        break;
+                    }
+                }
+                // Матч убрали из базы — читать больше нечего.
+                Err(_) => break,
+            }
             let creds = match state.credentials() {
                 Ok(creds) => creds,
                 Err(e) => {
@@ -377,6 +405,14 @@ mod tests {
     }
 
     /// Ничего не происходит — курсор стоит на границе событий.
+    #[test]
+    fn lobby_page_must_not_skip_missing_events() {
+        let mut cursor = Cursor::default();
+        let page = dto(r#"{"events":[{"id":51},{"id":52}],"latest_event_id":104}"#);
+        cursor.absorb(&page, &[]);
+        assert_eq!(cursor.request(), Some(52));
+    }
+
     #[test]
     fn idle_cursor_sits_on_latest() {
         let mut cursor = Cursor::default();

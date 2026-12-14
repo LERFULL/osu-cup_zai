@@ -30,7 +30,7 @@ export default function Pools() {
   const [menu, setMenu] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notes, setNotes] = useState<GenNote[]>([]);
-  const [wizard, setWizard] = useState(false);
+  const [wizard, setWizard] = useState<PoolTemplate | null | false>(false);
   const [showSeries, setShowSeries] = useState<number | null>(null);
 
   const reload = useCallback(async () => {
@@ -62,10 +62,6 @@ export default function Pools() {
         onClose={() => {
           setOpen(null);
           void reload();
-        }}
-        onGenerated={(report) => {
-          setNotes(report.notes);
-          setOpen({ kind: 'pool', id: report.pool.id });
         }}
       />
     );
@@ -154,30 +150,6 @@ export default function Pools() {
     });
   }
 
-  async function rollSeries(t: PoolTemplate) {
-    setMenu(null);
-    const name = window.prompt('Название серии', t.name);
-    if (name === null || name.trim() === '') return;
-
-    const raw = window.prompt(
-      'Сколько маппулов накатить под турнир?\nПо одному на раунд — карты между ними не повторятся.',
-      '4',
-    );
-    if (raw === null) return;
-    const count = Number(raw.trim());
-    if (!Number.isFinite(count) || count < 1) return;
-
-    await guard(async () => {
-      const reports = await ipc.generateSeries(t.id, name.trim(), count);
-      await reload();
-      const first = reports[0];
-      if (first?.pool.seriesId != null) {
-        setTab('series');
-        setShowSeries(first.pool.seriesId);
-      }
-    });
-  }
-
   const templateCard = (t: PoolTemplate) => (
     <div key={t.id} className={s.card}>
       <div className={s.text}>
@@ -204,7 +176,7 @@ export default function Pools() {
         </button>
         <Menu open={menu === `t${t.id}`} onClose={() => setMenu(null)} align="right">
           <MenuItem
-            onClick={() => void rollSeries(t)}
+            onClick={() => { setMenu(null); setWizard(t); }}
             note="Новая серия, карты между маппулами не повторятся"
           >
             Создать серию из шаблона
@@ -468,7 +440,7 @@ export default function Pools() {
 
             {/* Серия — самое частое создание в разделе: кнопка на виду. */}
             {tab === 'series' ? (
-              <Button variant="primary" onClick={() => setWizard(true)}>
+              <Button variant="primary" onClick={() => setWizard(null)}>
                 + Создать серию
               </Button>
             ) : null}
@@ -528,7 +500,7 @@ export default function Pools() {
                   title="Серий пока нет"
                   note="Серия — набор маппулов под один турнир. Создай пустую или сразу накатай по шаблону — по одному маппулу на раунд."
                   actions={
-                    <Button variant="primary" onClick={() => setWizard(true)}>
+                    <Button variant="primary" onClick={() => setWizard(null)}>
                       Создать серию
                     </Button>
                   }
@@ -567,9 +539,11 @@ export default function Pools() {
         </div>
       </div>
 
-      {wizard ? (
+      {wizard !== false ? (
         <SeriesWizard
           templates={templates}
+          initialTemplate={wizard}
+          occupied={new Set(series.map((x) => x.tournamentId))}
           onClose={() => setWizard(false)}
           onDone={(seriesId, genNotes) => {
             void reload();

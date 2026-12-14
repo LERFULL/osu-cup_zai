@@ -54,10 +54,15 @@ pub async fn list_beatmaps(
     filter: LibraryFilter,
     offset: i64,
     limit: i64,
+    difficulties: Option<bool>,
 ) -> Result<Page<Beatmap>> {
-    state
-        .db
-        .with(|conn| beatmaps::list(conn, &filter, offset, limit))
+    state.db.with(|conn| {
+        if difficulties.unwrap_or(false) {
+            beatmaps::list_difficulties(conn, &filter, offset, limit)
+        } else {
+            beatmaps::list(conn, &filter, offset, limit)
+        }
+    })
 }
 
 /// Счётчик раздела «Без мод-тегов» в дереве коллекций.

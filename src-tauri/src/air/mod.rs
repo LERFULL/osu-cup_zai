@@ -42,7 +42,6 @@ pub struct Session {
     pub hub: Arc<AirHub>,
     pub started_at: String,
     server: server::Running,
-    lobby: Option<lobby::Running>,
 }
 
 impl Session {
@@ -65,11 +64,7 @@ impl AirSlot {
             local_url: session.local_url(),
             started_at: Some(session.started_at.clone()),
             aired: Some(session.hub.aired().await),
-            lobby: session.lobby.as_ref().map(|l| LobbyStatus {
-                match_id: l.match_id,
-                room_id: l.room_id,
-                polling: l.is_alive(),
-            }),
+            lobby: None,
         })
     }
 
@@ -97,7 +92,6 @@ impl AirSlot {
             hub,
             started_at,
             server,
-            lobby: None,
         });
         drop(guard);
 
@@ -112,9 +106,6 @@ impl AirSlot {
             session.hub.close("Эфир окончен").await;
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
-            if let Some(lobby) = &session.lobby {
-                lobby.stop();
-            }
             session.server.stop();
         }
         drop(guard);
@@ -144,44 +135,6 @@ impl AirSlot {
 
     // ─────────────────────────────────────────────────────────────── лобби
 
-    /// Поднимает опрос лобби. Опрос идёт, только пока матч идёт: между матчами
-    /// он остановлен, иначе бюджет запросов уходит в пустоту.
-    pub async fn lobby_start(
-        &self,
-        app: &AppHandle,
-        state: Arc<AppState>,
-        match_id: i64,
-        room_id: i64,
-    ) -> Result<()> {
-        let mut guard = self.0.lock().await;
-        let Some(session) = guard.as_mut() else {
-            return Err(AppError::Other("Эфир не запущен".into()));
-        };
-
-        // Тот же матч и то же лобби — оставляем идущий опрос, а не поднимаем второй.
-        if let Some(running) = &session.lobby {
-            if running.match_id == match_id && running.room_id == room_id && running.is_alive() {
-                return Ok(());
-            }
-            running.stop();
-        }
-
-        session.lobby = Some(lobby::start(app, state, match_id, room_id));
-        Ok(())
-    }
-
-    pub async fn lobby_stop(&self) -> Result<()> {
-        let mut guard = self.0.lock().await;
-        let Some(session) = guard.as_mut() else {
-            return Ok(());
-        };
-        if let Some(running) = &session.lobby {
-            running.stop();
-        }
-        session.lobby = None;
-        Ok(())
-    }
-
     /// Общая обёртка: действие имеет смысл только при живом эфире.
     async fn with<F, Fut>(&self, work: F) -> Result<()>
     where
@@ -210,5 +163,67 @@ fn offline() -> AirStatus {
         started_at: None,
         aired: None,
         lobby: None,
+    }
+}
+
+/// Опрос лобби живёт отдельно от эфира.
+///
+/// Раньше он был частью сессии эфира, и из этого росли все беды привязки:
+/// без запущенного эфира привязать лобби было нельзя, остановка эфира рвала
+/// сбор статистики на середине матча, а перезапуск приложения забывал про
+/// привязку совсем. Турнирная статистика — данные матча, а не кадра, поэтому
+/// её источник больше не зависит от того, идёт ли трансляция.
+#[derive(Default)]
+pub struct LobbySlot(Mutex<Option<lobby::Running>>);
+
+impl LobbySlot {
+    pub async fn status(&self) -> Option<LobbyStatus> {
+        let guard = self.0.lock().await;
+        guard.as_ref().map(|l| LobbyStatus {
+            match_id: l.match_id,
+            room_id: l.room_id,
+            polling: l.is_alive(),
+        })
+    }
+
+    /// Поднимает опрос. Повторный вызов с тем же матчем и лобби ничего
+    /// не перезапускает: экран матча и пульт эфира могут просить об этом
+    /// одновременно, а второй опрос тратил бы тот же бюджет запросов.
+    pub async fn start(
+        &self,
+        app: &AppHandle,
+        state: Arc<AppState>,
+        match_id: i64,
+        room_id: i64,
+    ) -> Result<()> {
+        if room_id <= 0 {
+            return Err(AppError::Other(
+                "номер лобби — это число из адреса матча osu!".into(),
+            ));
+        }
+        let mut guard = self.0.lock().await;
+        if let Some(running) = &*guard {
+            if running.match_id == match_id && running.room_id == room_id && running.is_alive() {
+                return Ok(());
+            }
+        }
+        if let Some(running) = guard.take() {
+            running.stop();
+        }
+        *guard = Some(lobby::start(app, state, match_id, room_id));
+        Ok(())
+    }
+
+    /// Останавливает опрос. `match_id` — страховка от гонки: экран прошлого
+    /// матча не должен гасить опрос нового.
+    pub async fn stop(&self, match_id: Option<i64>) -> Result<()> {
+        let mut guard = self.0.lock().await;
+        if let Some(running) = &*guard {
+            if match_id.is_none() || match_id == Some(running.match_id) {
+                running.stop();
+                *guard = None;
+            }
+        }
+        Ok(())
     }
 }

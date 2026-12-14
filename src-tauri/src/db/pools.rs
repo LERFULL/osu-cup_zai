@@ -1156,6 +1156,7 @@ mod tests {
             fm_mods: vec![],
             skillsets: vec![],
             labels: vec![],
+            set_difficulty_ids: Vec::new(),
             set_count: None,
             set_stars_min: None,
             set_stars_max: None,

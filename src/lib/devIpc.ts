@@ -989,6 +989,11 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
     const offset = (a['offset'] as number) ?? 0;
     const limit = (a['limit'] as number) ?? 100;
     const all = filtered(f);
+    if (a['difficulties'] === true) {
+      all.sort((x, y) => (y.beatmapsetId ?? -y.beatmapId) - (x.beatmapsetId ?? -x.beatmapId)
+        || x.difficultyRating - y.difficultyRating || x.beatmapId - y.beatmapId);
+      return { items: all.slice(offset, offset + limit), total: all.length, offset };
+    }
 
     // Как в базе: строка — набор. Представитель — самая высокая сложность,
     // моды — объединение тегов всех сложностей набора, звёзды — разброс.
@@ -1011,6 +1016,7 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
       if (hardest === undefined) throw new Error('пустой набор в моке — так не бывает');
       const row: Beatmap = { ...hardest };
       row.setCount = list.length;
+      row.setDifficultyIds = list.map((m) => m.beatmapId);
       row.setStarsMin = Math.min(...list.map((m) => m.difficultyRating));
       row.setStarsMax = Math.max(...list.map((m) => m.difficultyRating));
       if (list.length > 1) {
@@ -1052,7 +1058,7 @@ const HANDLERS: Record<string, (a: Args) => unknown> = {
 
     return { items: rows.slice(offset, offset + limit), total: rows.length, offset };
   },
-  count_without_mods: () => maps.filter((m) => m.mods.length === 0).length,
+  count_without_mods: () => new Set(maps.filter((m) => m.mods.length === 0).map((m) => m.beatmapsetId ?? -m.beatmapId)).size,
 
   /** Сводка по выдаче — тем же фильтром, что и список. Числа про наборы. */
   library_summary: (a) => {

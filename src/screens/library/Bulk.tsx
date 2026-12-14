@@ -71,7 +71,7 @@ export function Bulk({ ids, selected, collections, here, onClear, onChanged, onD
 
   return (
     <div className={s.bulk}>
-      <span className={s.count}>Выбрано {maps(ids.length)}</span>
+      <span className={s.count}>Выбрано {maps(selected.length)}</span>
 
       {/* Мод-теги вынесены из меню в саму панель: их ставят и снимают чаще
           всего остального, а по счётчикам сразу видно, где чего не хватает. */}

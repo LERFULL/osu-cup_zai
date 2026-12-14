@@ -172,10 +172,6 @@ export function SeriesView({ id, onOpenPool, onChanged, onExit }: Props) {
   async function bindTournament(tournamentId: number | null) {
     setMenu(null);
     await guard(async () => {
-      if (tournamentId !== null) {
-        // Маппулы серии сразу становятся пулами турнира.
-        await ipc.addTournamentSeries(tournamentId, x.id).catch(() => undefined);
-      }
       await ipc.setSeriesTournament(x.id, tournamentId);
       await load();
       await onChanged();
@@ -216,7 +212,7 @@ export function SeriesView({ id, onOpenPool, onChanged, onExit }: Props) {
               <MenuItem
                 key={t.id}
                 onClick={() => void bindTournament(t.id)}
-                disabled={t.id === x.tournamentId}
+                disabled={t.id === x.tournamentId || allSeries.some((other) => other.tournamentId === t.id && other.id !== x.id)}
                 {...(allSeries.some((other) => other.tournamentId === t.id && other.id !== x.id)
                   ? { note: 'к этому турниру уже привязана серия' }
                   : {})}
@@ -227,6 +223,10 @@ export function SeriesView({ id, onOpenPool, onChanged, onExit }: Props) {
             {x.tournamentId !== null ? (
               <>
                 <MenuSeparator />
+                <MenuItem disabled={x.pools.length === 0} onClick={() => void bindTournament(x.tournamentId)}
+                  note="Заменит назначения по порядку маппулов серии">
+                  Обновить раунды турнира
+                </MenuItem>
                 <MenuItem onClick={() => void bindTournament(null)} danger>
                   Отвязать турнир
                 </MenuItem>
@@ -453,7 +453,7 @@ export function SeriesView({ id, onOpenPool, onChanged, onExit }: Props) {
 
             {x.pools.length === 0 ? (
               <p className={s.hint}>
-                В серии пока нет маппулов. Перетащи их сюда из общего списка или добавь пустой.
+                В серии пока нет маппулов. Нажми «Добавить маппул»: можно выбрать готовый, пустой или из шаблона.
               </p>
             ) : null}
 

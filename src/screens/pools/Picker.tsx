@@ -34,6 +34,8 @@ export function Picker({ poolId, slot, taken, onPick, onImport, onClose }: Props
   const [showHidden, setShowHidden] = useState(false);
   const [items, setItems] = useState<Beatmap[]>([]);
   const [total, setTotal] = useState(0);
+  const [offset, setOffset] = useState(0);
+  const pageSize = 100;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -59,6 +61,7 @@ export function Picker({ poolId, slot, taken, onPick, onImport, onClose }: Props
 
     let alive = true;
     setLoading(true);
+    setItems([]);
 
     // Пауза, чтобы каждая буква не уходила в базу отдельным запросом.
     const timer = setTimeout(() => {
@@ -67,8 +70,8 @@ export function Picker({ poolId, slot, taken, onPick, onImport, onClose }: Props
           const base =
             scope === 'slot' && rules !== null
               ? rules.filter
-              : { ...EMPTY_FILTER, mods: [slot.mod] };
-          const page = await ipc.listBeatmaps({ ...base, query }, 0, 200);
+              : EMPTY_FILTER;
+          const page = await ipc.listDifficulties({ ...base, query }, offset, pageSize);
           if (!alive) return;
           setItems(page.items);
           setTotal(page.total);
@@ -85,7 +88,7 @@ export function Picker({ poolId, slot, taken, onPick, onImport, onClose }: Props
       alive = false;
       clearTimeout(timer);
     };
-  }, [scope, rules, query, slot.mod]);
+  }, [scope, rules, query, offset]);
 
   const banned = new Set(rules?.hidden ?? []);
   const applyExclusions = scope === 'slot' && !showHidden;
@@ -99,7 +102,7 @@ export function Picker({ poolId, slot, taken, onPick, onImport, onClose }: Props
 
   return (
     <Panel
-      title={`Карта в слот ${slot.slotLabel}`}
+      title={`Сложность в слот ${slot.slotLabel}`}
       subtitle={`${scope === 'slot' && rules !== null ? rules.available : total} подходит · ${conditions}`}
       onClose={onClose}
     >
@@ -108,14 +111,14 @@ export function Picker({ poolId, slot, taken, onPick, onImport, onClose }: Props
         value={query}
         placeholder="Поиск по названию, артисту, мапперу"
         autoFocus
-        onChange={(e) => setQuery(e.target.value)}
+        onChange={(e) => { setOffset(0); setQuery(e.target.value); }}
       />
 
       <div className={s.scopes}>
-        <Chip active={scope === 'slot'} onClick={() => setScope('slot')}>
+        <Chip active={scope === 'slot'} onClick={() => { setOffset(0); setScope('slot'); }}>
           по слоту
         </Chip>
-        <Chip active={scope === 'all'} onClick={() => setScope('all')}>
+        <Chip active={scope === 'all'} onClick={() => { setOffset(0); setScope('all'); }}>
           вся библиотека
         </Chip>
         <Chip onClick={onImport}>своя карта</Chip>
@@ -138,6 +141,13 @@ export function Picker({ poolId, slot, taken, onPick, onImport, onClose }: Props
         </div>
       ) : null}
 
+      {total > pageSize ? (
+        <div className={s.hidden}>
+          <button className={s.link} disabled={loading || offset === 0} onClick={() => setOffset(offset - pageSize)}>← Назад</button>
+          <span>{offset + 1}–{Math.min(offset + pageSize, total)} из {total}</span>
+          <button className={s.link} disabled={loading || offset + pageSize >= total} onClick={() => setOffset(offset + pageSize)}>Далее →</button>
+        </div>
+      ) : null}
       {error !== null ? (
         <Empty title="Не получилось прочитать библиотеку" note={error} />
       ) : shown.length === 0 && !loading ? (
@@ -166,7 +176,9 @@ export function Picker({ poolId, slot, taken, onPick, onImport, onClose }: Props
                   title={`${m.artist} — ${m.title}`}
                   version={m.version}
                   // Мод слота, а не первый тег карты: выбираем именно в этот слот.
-                  mod={slot.mod}
+                  mod={m.mods[0] ?? slot.mod}
+                  mods={m.mods}
+                  untagged={m.mods.length === 0}
                   selected={slot.beatmapId === m.beatmapId}
                   onClick={() => onPick(m)}
                 />

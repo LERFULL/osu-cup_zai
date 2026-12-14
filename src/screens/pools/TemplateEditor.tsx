@@ -3,7 +3,6 @@ import { Button, Chip, Empty, Menu, MenuItem, RangeSlider, SlotLine } from '@/co
 import {
   MOD_TAGS,
   SKILLSETS,
-  type GenReport,
   type GenRules,
   type ModTag,
   type PoolTemplate,
@@ -21,13 +20,12 @@ import s from './TemplateEditor.module.css';
 interface Props {
   id: number;
   onClose: () => void;
-  onGenerated: (report: GenReport) => void;
 }
 
 /** Слот в редакторе: id нужен только чтобы React не путал строки местами. */
 type Draft = TemplateSlot;
 
-export function TemplateEditor({ id, onClose, onGenerated }: Props) {
+export function TemplateEditor({ id, onClose }: Props) {
   const { collections } = useApp();
   const [name, setName] = useState('');
   const [rules, setRules] = useState<GenRules | null>(null);
@@ -151,17 +149,6 @@ export function TemplateEditor({ id, onClose, onGenerated }: Props) {
     }
   }
 
-  async function roll() {
-    if (dirty) await save();
-    const poolName = window.prompt('Название маппула', name);
-    if (poolName === null || poolName.trim() === '') return;
-    try {
-      onGenerated(await ipc.generatePool(id, poolName.trim()));
-    } catch (e) {
-      setError(String(e));
-    }
-  }
-
   const total = draft.reduce((n, x) => n + x.count, 0);
   const sourceLabel = (cid: number | null) =>
     cid === null ? null : (collections.find((c) => c.id === cid)?.name ?? null);
@@ -194,7 +181,7 @@ export function TemplateEditor({ id, onClose, onGenerated }: Props) {
   return (
     <div className={s.screen}>
       <header className={s.bar}>
-        <button className={s.back} onClick={onClose} type="button" aria-label="Назад">
+        <button className={s.back} disabled={saving} onClick={() => { if (!dirty || window.confirm('Выйти без сохранения шаблона?')) onClose(); }} type="button" aria-label="Назад">
           ‹
         </button>
         <input
@@ -209,9 +196,6 @@ export function TemplateEditor({ id, onClose, onGenerated }: Props) {
         <span className={s.sub}>{slotsWord(total)}</span>
 
         <div className={s.right}>
-          <Button size="sm" onClick={() => void roll()}>
-            ↻ Скатать маппул
-          </Button>
           <Button
             size="sm"
             variant="primary"
@@ -228,7 +212,11 @@ export function TemplateEditor({ id, onClose, onGenerated }: Props) {
           {error !== null ? <div className={s.error}>{error}</div> : null}
 
           <section className={s.panel}>
-            <h3 className={s.h3}>Слоты</h3>
+            <h3 className={s.h3}>Структура шаблона</h3>
+            <p className={s.hint}>
+              {draft.map((x) => `${x.mod} × ${x.count}`).join('  ·  ')}
+              {draft.length ? ' — ' : ''}Сохрани шаблон, чтобы использовать его в маппулах и сериях.
+            </p>
 
             {draft.length === 0 ? (
               <p className={s.hint}>

@@ -73,43 +73,38 @@ export function useBeatmapPages(filter: LibraryFilter) {
     }
   }, [filter]);
 
-  const patch = useCallback((map: Beatmap) => {
-    setItems((prev) => prev.map((m) => (m.beatmapId === map.beatmapId ? map : m)));
-  }, []);
-
   /**
    * Перечитывает всё, что уже пролистано, одним запросом. Нужен после массовых
    * действий: пришлось бы иначе тянуть каждую задетую карту по отдельности.
    */
   const reload = useCallback(async () => {
-    const my = run.current;
+    const my = ++run.current;
     const want = Math.max(PAGE, loaded.current);
-
+    busy.current = true;
     try {
-      const page = await ipc.listBeatmaps(filter, 0, want);
-      if (my !== run.current) return;
-      loaded.current = page.items.length;
-      known.current = page.total;
-      setItems(page.items);
-      setTotal(page.total);
+      const rows: Beatmap[] = [];
+      let total = 0;
+      do {
+        const page = await ipc.listBeatmaps(filter, rows.length, want - rows.length);
+        if (my !== run.current) return;
+        rows.push(...page.items);
+        total = page.total;
+        if (!page.items.length) break;
+      } while (rows.length < Math.min(want, total));
+      loaded.current = rows.length;
+      known.current = total;
+      setItems(rows);
+      setTotal(total);
+      setError(null);
     } catch (e: unknown) {
       if (my === run.current) setError(String(e));
+    } finally {
+      if (my === run.current) {
+        busy.current = false;
+        setLoading(false);
+      }
     }
   }, [filter]);
 
-  const drop = useCallback((ids: number[]) => {
-    const gone = new Set(ids);
-    setItems((prev) => {
-      const next = prev.filter((m) => !gone.has(m.beatmapId));
-      loaded.current = next.length;
-      return next;
-    });
-    setTotal((t) => {
-      const next = Math.max(0, t - ids.length);
-      known.current = next;
-      return next;
-    });
-  }, []);
-
-  return { items, total, loading, error, loadMore, patch, drop, reload };
+  return { items, total, loading, error, loadMore, reload };
 }

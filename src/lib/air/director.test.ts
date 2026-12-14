@@ -118,6 +118,9 @@ const stats = (): PlayerStats => ({
   lobbyPassed: 0,
   lobbyAvgAccuracy: null,
   lobbyAvgMiss: null,
+  lobbyBestAccuracy: null,
+  lobbyBestCombo: null,
+  lobbyRecent: [],
 });
 
 function context(patch: Partial<AirContext> = {}): AirContext {

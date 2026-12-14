@@ -14,7 +14,8 @@ import s from './Editor.module.css';
 export function Pools({ id, t, state, pools, series, run }: EditorCtx) {
   const [menu, setMenu] = useState<string | null>(null);
 
-  const withSeries = series.filter((x) => x.pools.length > 0);
+  const bound = series.find((x) => x.tournamentId === id);
+  const withSeries = series.filter((x) => x.pools.length > 0 && (bound ? x.id === bound.id : x.tournamentId === null));
   const name = (poolId: number) => pools.find((p) => p.id === poolId)?.name ?? `маппул ${poolId}`;
 
   // Тексты проверок, которые уже показаны блоком пересечений.
@@ -75,12 +76,7 @@ export function Pools({ id, t, state, pools, series, run }: EditorCtx) {
                 onClick={() => {
                   setMenu(null);
                   run(async () => {
-                    await ipc.addTournamentSeries(id, x.id);
-                    // Серия привязывается к турниру в обе стороны: из серии
-                    // и из турнира — связь одна.
-                    if (x.tournamentId !== id) {
-                      await ipc.setSeriesTournament(x.id, id).catch(() => undefined);
-                    }
+                    await ipc.setSeriesTournament(x.id, id);
                   });
                 }}
               >

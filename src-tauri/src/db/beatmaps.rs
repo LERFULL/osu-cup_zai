@@ -74,6 +74,7 @@ fn map_row(row: &Row) -> rusqlite::Result<Beatmap> {
         fm_mods: Vec::new(),
         skillsets: Vec::new(),
         labels: Vec::new(),
+        set_difficulty_ids: Vec::new(),
         set_count: None,
         set_stars_min: None,
         set_stars_max: None,
@@ -701,14 +702,38 @@ fn set_sort_key(f: &LibraryFilter) -> String {
     format!("{col} {dir}, set_key {dir}")
 }
 
-/// Страница библиотеки. Фильтрация и срез целиком на стороне SQL —
-/// библиотека рассчитана на десятки тысяч карт.
-///
-/// Строка списка — это набор целиком: одна карта = один объект, сложности
-/// живут внутри неё. Фильтр отбирает сложности (звёзды, моды, скилсеты…),
-/// а показывается набор, если под условия попала хотя бы одна из его
-/// сложностей. Моды строки — объединение тегов всех сложностей набора:
-/// карта с HD- и DT-версиями честно показывает оба тега.
+/// Сложности для ручного выбора в редакторе маппула.
+pub fn list_difficulties(
+    conn: &Connection,
+    f: &LibraryFilter,
+    offset: i64,
+    limit: i64,
+) -> Result<Page<Beatmap>> {
+    // Подбор не должен наследовать ни представителя, ни объединённые моды
+    // строки библиотеки. Фильтруем до разбиения на страницы.
+    let w = build_where(conn, f)?;
+    let conditions = if w.conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", w.conds.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT {COLS} FROM beatmaps b{}{conditions}
+         ORDER BY COALESCE(b.beatmapset_id, -b.beatmap_id) DESC,
+                  b.difficulty_rating, b.beatmap_id LIMIT ? OFFSET ?",
+        w.joins
+    );
+    let offset = offset.max(0);
+    let limit = limit.clamp(1, 500);
+    let mut args: Vec<&dyn ToSql> = w.args.iter().map(|a| a.as_ref()).collect();
+    args.extend([&limit as &dyn ToSql, &offset]);
+    let mut stmt = conn.prepare(&sql)?;
+    let mut items = stmt.query_map(args.as_slice(), map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    attach(conn, &mut items)?;
+    Ok(Page { items, total: count_for(conn, f)?, offset })
+}
+
+/// Библиотека: одна строка на набор, моды объединены по всем сложностям.
 pub fn list(
     conn: &Connection,
     f: &LibraryFilter,
@@ -747,6 +772,7 @@ pub fn list(
            SELECT {COLS},
                   {SET_KEY} AS set_key,
                   COUNT(*) OVER (PARTITION BY {SET_KEY}) AS set_count,
+                  json_group_array(b.beatmap_id) OVER (PARTITION BY {SET_KEY}) AS difficulty_ids,
                   MIN(b.difficulty_rating) OVER (PARTITION BY {SET_KEY}) AS set_stars_min,
                   MAX(b.difficulty_rating) OVER (PARTITION BY {SET_KEY}) AS set_stars_max,
                   MAX(b.added_at) OVER (PARTITION BY {SET_KEY}) AS set_added_max,
@@ -771,6 +797,8 @@ pub fn list(
     let rows = stmt.query_map(refs.as_slice(), |r| {
         let mut m = map_row(r)?;
         m.set_count = Some(r.get("set_count")?);
+        let ids: serde_json::Value = r.get("difficulty_ids")?;
+        m.set_difficulty_ids = ids.as_array().into_iter().flatten().filter_map(|v| v.as_i64()).collect();
         m.set_stars_min = Some(r.get("set_stars_min")?);
         m.set_stars_max = Some(r.get("set_stars_max")?);
         Ok(m)
@@ -1040,7 +1068,7 @@ pub fn summary(conn: &Connection, f: &LibraryFilter) -> Result<LibrarySummary> {
 /// дереву нужно одно число, а не страница.
 pub fn count_without_mods(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM beatmaps b
+        "SELECT COUNT(DISTINCT COALESCE(b.beatmapset_id, -b.beatmap_id)) FROM beatmaps b
          WHERE NOT EXISTS (SELECT 1 FROM beatmap_mods m WHERE m.beatmap_id = b.beatmap_id)",
         [],
         |r| r.get(0),

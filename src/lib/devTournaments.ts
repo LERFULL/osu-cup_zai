@@ -1988,6 +1988,9 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
         lobbyPassed: 0,
         lobbyAvgAccuracy: null,
         lobbyAvgMiss: null,
+        lobbyBestAccuracy: null,
+        lobbyBestCombo: null,
+        lobbyRecent: [],
       };
     },
 

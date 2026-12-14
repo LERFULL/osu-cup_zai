@@ -301,7 +301,7 @@ export const useAir = create<AirStore>((set, get) => ({
   async stop() {
     try {
       detachTimers();
-      await ipc.airLobbyStop();
+      // Эфир гаснет, сбор статистики — нет: он принадлежит матчу.
       set({ status: await ipc.airStop(), airing: null, proposals: [], lobby: null });
     } catch (e) {
       set({ error: String(e) });
@@ -654,9 +654,10 @@ async function watchMatch(get: Get, set: Set) {
       : (ctx.bracket.matches.find((m) => m.status === 'running') ?? null);
 
   if (running === null) {
-    // Матчей нет — эфир в паузе. Опрос лобби при этом остановлен.
+    // Матчей нет — эфир в паузе. Опрос гасим только для того матча, за которым
+    // следил эфир: чужой матч продолжает собирать статистику.
     if (state.lobby !== null) {
-      await ipc.airLobbyStop();
+      await ipc.airLobbyStop(state.lobby.matchId);
       set({ lobby: null });
     }
     if (state.watching !== null) set({ watching: null });
@@ -680,8 +681,8 @@ async function watchMatch(get: Get, set: Set) {
       state.lobby.roomId !== next.lobbyId)
   ) {
     try {
-      // Сначала гасим старый опрос, если он был: слот опроса один на сессию.
-      await ipc.airLobbyStop();
+      // Смена матча или лобби — один вызов: опрос сам заменит прошлый, а экран
+      // матча мог поднять его ещё до старта эфира.
       await ipc.airLobbyStart(next.id, next.lobbyId);
       set({
         lobby: {

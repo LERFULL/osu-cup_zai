@@ -86,6 +86,9 @@ export const clearCredentials = () => invoke<void>('clear_credentials');
 export const listBeatmaps = (filter: LibraryFilter, offset: number, limit: number) =>
   invoke<Page<Beatmap>>('list_beatmaps', { filter, offset, limit });
 
+export const listDifficulties = (filter: LibraryFilter, offset: number, limit: number) =>
+  invoke<Page<Beatmap>>('list_beatmaps', { filter, offset, limit, difficulties: true });
+
 /** Сколько карт ещё без мод-тегов — счётчик системного раздела дерева. */
 export const countWithoutMods = () => invoke<number>('count_without_mods');
 
@@ -324,8 +327,8 @@ export const setExclusionEnabled = (id: number, enabled: boolean) =>
 export const listSeries = () => invoke<Series[]>('list_series');
 export const getSeries = (id: number) => invoke<Series>('get_series', { id });
 
-export const createSeries = (name: string, kind: SeriesKind) =>
-  invoke<Series>('create_series', { name, kind });
+export const createSeries = (name: string, kind: SeriesKind, tournamentId: number | null = null) =>
+  invoke<Series>('create_series', { name, kind, tournamentId });
 
 export const renameSeries = (id: number, name: string) =>
   invoke<void>('rename_series', { id, name });
@@ -385,8 +388,8 @@ export const applyTemplateToPool = (poolId: number, templateId: number) =>
   invoke<GenReport>('apply_template_to_pool', { poolId, templateId });
 
 /** Серия под турнир: создаётся сама серия и `count` пулов в ней. */
-export const generateSeries = (templateId: number, name: string, count: number) =>
-  invoke<GenReport[]>('generate_series', { templateId, name, count });
+export const generateSeries = (templateId: number, name: string, count: number, tournamentId: number | null = null) =>
+  invoke<GenReport[]>('generate_series', { templateId, name, count, tournamentId });
 
 /** Скатать серию целиком: карты каждого следующего пула вычитаются из набора. */
 export const rollSeries = (seriesId: number, keepPinned: boolean) =>
@@ -727,11 +730,23 @@ export const airPatch = (layer: SceneId, payload: ScenePayload) =>
   invoke<void>('air_patch', { layer, payload });
 
 
-/** Опрос лобби. Идёт, только пока матч идёт. */
-export const airLobbyStart = (matchId: number, roomId: number) =>
+/**
+ * Опрос лобби. Живёт отдельно от эфира и идёт, пока матч идёт и лобби
+ * привязано: турнирная статистика не должна зависеть от трансляции.
+ */
+export const airLobbyStart = (matchId: number, roomId: number | null) =>
   invoke<void>('air_lobby_start', { matchId, roomId });
 
-export const airLobbyStop = () => invoke<void>('air_lobby_stop');
+/** `matchId` — чтобы экран прошлого матча не гасил опрос нового. */
+export const airLobbyStop = (matchId: number | null = null) =>
+  invoke<void>('air_lobby_stop', { matchId });
+
+/** Матчи с привязанным лобби: сбор статистики идёт и вне открытого экрана. */
+export const activeLobbies = () => invoke<[number, number][]>('active_lobbies');
+
+/** Читается ли лобби этого матча прямо сейчас. */
+export const lobbyRunning = (matchId: number) =>
+  invoke<boolean>('lobby_running', { matchId });
 
 /** Номер лобби матча. `null` — матч ведётся только судьёй. */
 export const setMatchLobby = (id: number, roomId: number | null) =>

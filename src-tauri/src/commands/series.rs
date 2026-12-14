@@ -29,9 +29,11 @@ pub async fn create_series(
     state: State<'_, Arc<AppState>>,
     name: String,
     kind: String,
+    tournament_id: Option<i64>,
 ) -> Result<Series> {
     state.db.with_tx(|tx| {
         let id = series_db::create(tx, &name, &kind)?;
+        series_db::set_tournament(tx, id, tournament_id)?;
         series_db::get(tx, id)
     })
 }
@@ -76,7 +78,7 @@ pub async fn set_series_tournament(
 ) -> Result<()> {
     state
         .db
-        .with(|conn| series_db::set_tournament(conn, id, tournament_id))
+        .with_tx(|tx| series_db::set_tournament(tx, id, tournament_id))
 }
 
 /// Смена типа. Обратно в турнирную — только если между пулами нет повторов:
@@ -215,10 +217,15 @@ pub async fn generate_series(
     template_id: i64,
     name: String,
     count: i64,
+    tournament_id: Option<i64>,
 ) -> Result<Vec<GenReport>> {
-    state
-        .db
-        .with_tx(|tx| generate::generate_series(tx, template_id, &name, count))
+    state.db.with_tx(|tx| {
+        let reports = generate::generate_series(tx, template_id, &name, count)?;
+        if let Some(id) = reports.first().and_then(|r| r.pool.series_id) {
+            series_db::set_tournament(tx, id, tournament_id)?;
+        }
+        Ok(reports)
+    })
 }
 
 /// Скатать серию целиком. Пулы катаются по позиции, карты каждого следующего

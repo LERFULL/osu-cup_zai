@@ -80,6 +80,7 @@ export interface Beatmap {
   /** Заполняется только в списке библиотеки, где строка — весь набор:
    *  сколько сложностей внутри и какой у них разброс звёзд. */
   setCount?: number | null;
+  setDifficultyIds?: number[];
   setStarsMin?: number | null;
   setStarsMax?: number | null;
 }
@@ -761,6 +762,28 @@ export interface PlayerStats {
   lobbyAvgAccuracy: number | null;
   /** Среднее число промахов за карту. */
   lobbyAvgMiss: number | null;
+  /** Лучшая точность за одну карту, 0..1. */
+  lobbyBestAccuracy: number | null;
+  /** Лучшее комбо за карту. */
+  lobbyBestCombo: number | null;
+  /** Последние карты из привязанных лобби, новые сверху. */
+  lobbyRecent: LobbyMap[];
+}
+
+/** Карта, сыгранная в лобби: турнирная статистика, а не профиль osu!. */
+export interface LobbyMap {
+  gameId: number;
+  title: string | null;
+  beatmapId: number | null;
+  mods: string[];
+  accuracy: number | null;
+  /** Место в игре по очкам: 1 — первый. */
+  place: number;
+  /** Сколько человек играло эту карту. */
+  players: number;
+  passed: boolean;
+  miss: number | null;
+  combo: number | null;
 }
 
 /** Расширенный профиль osu! — то, что тянет карточка игрока с API. */

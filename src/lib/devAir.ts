@@ -163,6 +163,7 @@ export function airHandlers(): Record<string, (a: Args) => unknown> {
     air_lobby_start: () => undefined,
     air_lobby_stop: () => undefined,
     set_match_lobby: () => undefined,
+    active_lobbies: () => [] as [number, number][],
 
     air_config: (a) => configs.get(num(a, 'tournamentId')) ?? null,
     air_set_config: (a) => {

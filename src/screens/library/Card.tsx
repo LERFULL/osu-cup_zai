@@ -10,7 +10,6 @@ import s from './Card.module.css';
 interface Props {
   beatmapId: number;
   onClose: () => void;
-  onChanged: (map: Beatmap) => void;
   /** Правка доехала до базы или откатилась: можно читать сводные счётчики. */
   onSaved?: () => void;
   /** Карты убраны из библиотеки — список наверху пересобирается. */
@@ -20,7 +19,7 @@ interface Props {
 }
 
 /** Карточка карты: всё, что о ней известно, и всё, что в ней можно править. */
-export function Card({ beatmapId, onClose, onChanged, onSaved, onDeleted, onOpen }: Props) {
+export function Card({ beatmapId, onClose, onSaved, onDeleted, onOpen }: Props) {
   const [map, setMap] = useState<Beatmap | null>(null);
   const [siblings, setSiblings] = useState<Beatmap[]>([]);
   const [mod, setMod] = useState<ModTag>('NM');
@@ -70,7 +69,6 @@ export function Card({ beatmapId, onClose, onChanged, onSaved, onDeleted, onOpen
     const next = change(before);
     latest.current = next;
     setMap(next);
-    onChanged(next);
 
     chain.current = chain.current
       .then(() => save(next))
@@ -78,7 +76,6 @@ export function Card({ beatmapId, onClose, onChanged, onSaved, onDeleted, onOpen
       .catch((e: unknown) => {
         latest.current = before;
         setMap(before);
-        onChanged(before);
         setFailed(`Не сохранилось: ${String(e)}`);
       })
       .then(() => onSaved?.());

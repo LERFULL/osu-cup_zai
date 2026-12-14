@@ -480,8 +480,11 @@ pub fn stats(conn: &Connection, id: i64) -> Result<PlayerStats> {
     let (lobby_maps, lobby_passed): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(ls.passed), 0)
            FROM lobby_scores ls
+           JOIN lobby_games lg ON lg.id = ls.game_id
+           JOIN matches m ON m.id = lg.match_id
            JOIN players p ON p.osu_user_id = ls.osu_user_id
-          WHERE p.id = ?1",
+          WHERE p.id = ?1
+            AND (m.player_a = p.id OR m.player_b = p.id)",
         params![id],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     )?;
@@ -489,11 +492,65 @@ pub fn stats(conn: &Connection, id: i64) -> Result<PlayerStats> {
     let (lobby_avg_accuracy, lobby_avg_miss): (Option<f64>, Option<f64>) = conn.query_row(
         "SELECT AVG(ls.accuracy), AVG(ls.miss)
            FROM lobby_scores ls
+           JOIN lobby_games lg ON lg.id = ls.game_id
+           JOIN matches m ON m.id = lg.match_id
            JOIN players p ON p.osu_user_id = ls.osu_user_id
-          WHERE p.id = ?1",
+          WHERE p.id = ?1
+            AND (m.player_a = p.id OR m.player_b = p.id)",
         params![id],
         |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<f64>>(1)?)),
     )?;
+
+    // Пиковые значения и сами карты: «средняя точность» без конкретных карт
+    // ничего не говорит о том, как игрок провёл турнир.
+    let (lobby_best_accuracy, lobby_best_combo): (Option<f64>, Option<i64>) = conn.query_row(
+        "SELECT MAX(ls.accuracy), MAX(ls.max_combo)
+           FROM lobby_scores ls
+           JOIN lobby_games lg ON lg.id = ls.game_id
+           JOIN matches m ON m.id = lg.match_id
+           JOIN players p ON p.osu_user_id = ls.osu_user_id
+          WHERE p.id = ?1
+            AND (m.player_a = p.id OR m.player_b = p.id)",
+        params![id],
+        |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<i64>>(1)?)),
+    )?;
+
+    // Место в игре считается по очкам остальных участников той же игры:
+    // отдельного «места» лобби osu! не отдаёт.
+    let mut st = conn.prepare(
+        "SELECT lg.game_id, lg.title, lg.beatmap_id, lg.mods, ls.accuracy,
+                ls.max_combo, ls.passed, ls.miss,
+                (SELECT COUNT(*) FROM lobby_scores x
+                  WHERE x.game_id = lg.id AND x.total_score > ls.total_score) AS higher,
+                (SELECT COUNT(*) FROM lobby_scores x WHERE x.game_id = lg.id) AS total
+           FROM lobby_scores ls
+           JOIN lobby_games lg ON lg.id = ls.game_id
+           JOIN matches m ON m.id = lg.match_id
+           JOIN players p ON p.osu_user_id = ls.osu_user_id
+          WHERE p.id = ?1
+            AND (m.player_a = p.id OR m.player_b = p.id)
+          ORDER BY COALESCE(lg.start_time, lg.created_at) DESC, lg.id DESC
+          LIMIT 12",
+    )?;
+    let lobby_recent = st
+        .query_map(params![id], |r| {
+            let mods: Option<String> = r.get(3)?;
+            Ok(crate::model::LobbyMap {
+                game_id: r.get(0)?,
+                title: r.get(1)?,
+                beatmap_id: r.get(2)?,
+                mods: mods
+                    .and_then(|m| serde_json::from_str::<Vec<String>>(&m).ok())
+                    .unwrap_or_default(),
+                accuracy: r.get(4)?,
+                combo: r.get(5)?,
+                passed: r.get::<_, i64>(6)? != 0,
+                miss: r.get(7)?,
+                place: r.get::<_, i64>(8)? + 1,
+                players: r.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
 
     Ok(PlayerStats {
         player_id: id,
@@ -514,6 +571,9 @@ pub fn stats(conn: &Connection, id: i64) -> Result<PlayerStats> {
         lobby_passed,
         lobby_avg_accuracy,
         lobby_avg_miss,
+        lobby_best_accuracy,
+        lobby_best_combo,
+        lobby_recent,
     })
 }
 

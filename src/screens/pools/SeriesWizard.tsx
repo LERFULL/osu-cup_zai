@@ -7,6 +7,8 @@ import s from './SeriesWizard.module.css';
 
 interface Props {
   templates: PoolTemplate[];
+  initialTemplate: PoolTemplate | null;
+  occupied: Set<number | null>;
   onClose: () => void;
   /** Готово: серия создана. Возвращает её id и отчёт генерации, если была. */
   onDone: (seriesId: number, notes: GenNote[]) => void;
@@ -18,11 +20,11 @@ interface Props {
  * window.prompt: серия — самое частое действие раздела, и начинать его
  * нужно одним понятным окном.
  */
-export function SeriesWizard({ templates, onClose, onDone }: Props) {
+export function SeriesWizard({ templates, initialTemplate, occupied, onClose, onDone }: Props) {
   const [name, setName] = useState('');
   const [kind, setKind] = useState<SeriesKind>('tournament');
   const [tournamentId, setTournamentId] = useState<number | null>(null);
-  const [templateId, setTemplateId] = useState<number | null>(null);
+  const [templateId, setTemplateId] = useState<number | null>(initialTemplate?.id ?? null);
   const [count, setCount] = useState('4');
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [busy, setBusy] = useState(false);
@@ -45,29 +47,20 @@ export function SeriesWizard({ templates, onClose, onDone }: Props) {
       const trimmed = name.trim();
       if (template !== null) {
         // Серия по шаблону: генерируем пулы сразу и привязываем турнир.
-        const n = Math.floor(Number(count.trim()));
-        if (!Number.isFinite(n) || n < 1 || n > 24) {
+        const n = Number(count.trim());
+        if (!Number.isInteger(n) || n < 1 || n > 24) {
           setError('Число маппулов — от 1 до 24');
           return;
         }
-        const reports = await ipc.generateSeries(template.id, trimmed === '' ? template.name : trimmed, n);
+        const reports = await ipc.generateSeries(template.id, trimmed === '' ? template.name : trimmed, n, tournamentId);
         const first = reports[0];
         const seriesId = first?.pool.seriesId ?? null;
-        if (seriesId !== null && tournamentId !== null) {
-          await ipc.setSeriesTournament(seriesId, tournamentId);
-          // Маппулы серии сразу уезжают в турнир по раундам.
-          await ipc.addTournamentSeries(tournamentId, seriesId).catch(() => undefined);
-        }
         onClose();
         if (seriesId !== null) onDone(seriesId, reports.flatMap((r) => r.notes));
         return;
       }
 
-      const made = await ipc.createSeries(trimmed === '' ? 'Новая серия' : trimmed, kind);
-      if (tournamentId !== null) {
-        await ipc.setSeriesTournament(made.id, tournamentId);
-        await ipc.addTournamentSeries(tournamentId, made.id).catch(() => undefined);
-      }
+      const made = await ipc.createSeries(trimmed || 'Новая серия', kind, tournamentId);
       onClose();
       onDone(made.id, []);
     } catch (e) {
@@ -119,7 +112,7 @@ export function SeriesWizard({ templates, onClose, onDone }: Props) {
             </button>
             <button
               className={[s.kind, kind === 'free' ? s.kindOn : null].filter(Boolean).join(' ')}
-              onClick={() => setKind('free')}
+              onClick={() => { setKind('free'); setTemplateId(null); setTournamentId(null); }}
               type="button"
             >
               Свободная
@@ -132,23 +125,25 @@ export function SeriesWizard({ templates, onClose, onDone }: Props) {
           <span className={s.label}>Турнир</span>
           <select
             className={s.input}
+            disabled={kind === 'free'}
             value={tournamentId ?? ''}
             onChange={(e) => setTournamentId(e.target.value === '' ? null : Number(e.target.value))}
           >
             <option value="">— пока без турнира —</option>
             {tournaments.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name}
+              <option key={t.id} value={t.id} disabled={occupied.has(t.id)}>
+                {t.name}{occupied.has(t.id) ? ' — серия уже привязана' : ''}
               </option>
             ))}
           </select>
-          <span className={s.hint}>Привязку можно задать и позже, в самой серии.</span>
+          <span className={s.hint}>{kind === 'free' ? 'Турнир и автосборка доступны для турнирной серии.' : 'Привязку можно задать и позже, в самой серии.'}</span>
         </label>
 
         <label className={s.field}>
           <span className={s.label}>Шаблон (необязательно)</span>
           <select
             className={s.input}
+            disabled={kind === 'free'}
             value={templateId ?? ''}
             onChange={(e) => setTemplateId(e.target.value === '' ? null : Number(e.target.value))}
           >
