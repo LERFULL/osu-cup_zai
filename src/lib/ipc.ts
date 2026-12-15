@@ -649,6 +649,8 @@ export const matchState = (id: number) => invoke<MatchState>('match_state', { id
 export const setMatchPool = (id: number, poolId: number | null) =>
   invoke<MatchState>('set_match_pool', { id, poolId });
 
+export const startMatch = (id: number) => invoke<MatchState>('start_match', { id });
+
 export const setMatchFirstBan = (id: number, playerId: number) =>
   invoke<MatchState>('set_match_first_ban', { id, playerId });
 
@@ -663,7 +665,7 @@ export const recordResult = (id: number, winnerId: number) =>
 
 export const undoMatchAction = (id: number) => invoke<MatchState>('undo_match_action', { id });
 
-export const setMatchWalkover = (id: number, winnerId: number, emergency = false) =>
+export const setMatchWalkover = (id: number, winnerId: number, emergency: boolean) =>
   invoke<MatchState>('set_match_walkover', { id, winnerId, emergency });
 
 export const setMatchManualResult = (
@@ -671,7 +673,7 @@ export const setMatchManualResult = (
   winnerId: number,
   scoreA: number,
   scoreB: number,
-  emergency = false,
+  emergency: boolean,
 ) => invoke<MatchState>('set_match_manual_result', { id, winnerId, scoreA, scoreB, emergency });
 
 /** Что случится, если снести результат: считается до правки, а не после. */
@@ -738,7 +740,7 @@ export const airLobbyStart = (matchId: number, roomId: number | null) =>
   invoke<void>('air_lobby_start', { matchId, roomId });
 
 /** `matchId` — чтобы экран прошлого матча не гасил опрос нового. */
-export const airLobbyStop = (matchId: number | null = null) =>
+export const airLobbyStop = (matchId: number) =>
   invoke<void>('air_lobby_stop', { matchId });
 
 /** Матчи с привязанным лобби: сбор статистики идёт и вне открытого экрана. */
@@ -747,6 +749,9 @@ export const activeLobbies = () => invoke<[number, number][]>('active_lobbies');
 /** Читается ли лобби этого матча прямо сейчас. */
 export const lobbyRunning = (matchId: number) =>
   invoke<boolean>('lobby_running', { matchId });
+
+export const lobbySnapshot = (matchId: number) =>
+  invoke<LobbyUpdate | null>('lobby_snapshot', { matchId });
 
 /** Номер лобби матча. `null` — матч ведётся только судьёй. */
 export const setMatchLobby = (id: number, roomId: number | null) =>

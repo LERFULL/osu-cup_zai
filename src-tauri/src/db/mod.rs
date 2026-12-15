@@ -11,6 +11,7 @@ pub mod feasible;
 pub mod generate;
 pub mod history;
 pub mod labels;
+mod lifecycle;
 pub mod matches;
 pub mod players;
 pub mod pools;
@@ -24,7 +25,7 @@ pub mod tournaments;
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use crate::error::{AppError, Result};
 
@@ -76,10 +77,85 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (8, LIBRARY),
     (9, SERIES_TOURNAMENT),
     (10, LOBBY_STATS),
+    (11, include_str!("migrations/011_history_and_settlements.sql")),
 ];
 
 /// Версия схемы, которую ожидает текущий код.
-const TARGET_VERSION: i64 = 10;
+const TARGET_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
+
+fn schema_version(conn: &Connection) -> Result<i64> {
+    let version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+    if !(0..=TARGET_VERSION).contains(&version) {
+        return Err(AppError::Db(format!(
+            "Несовместимая версия базы {version}. Приложение поддерживает версии до {TARGET_VERSION}"
+        )));
+    }
+    Ok(version)
+}
+
+// В выпусках до v11 отдельные ALTER успевали сохраниться до смены user_version.
+// Все ADD COLUMN в этих миграциях однострочные. Остальной SQL выполняем целиком
+// (в том числе триггеры, в которых встречаются внутренние точки с запятой).
+fn apply_migration(conn: &Connection, target: i64, sql: &str) -> Result<()> {
+    if !(3..=10).contains(&target) {
+        return Ok(conn.execute_batch(sql)?);
+    }
+    let mut pending = String::new();
+    for line in sql.lines() {
+        let words: Vec<_> = line.split_whitespace().collect();
+        if let ["ALTER", "TABLE", table, "ADD", "COLUMN", column, ty, ..] = words.as_slice() {
+            conn.execute_batch(&pending)?;
+            pending.clear();
+            let existing: Option<String> = conn.query_row(
+                "SELECT type FROM pragma_table_info(?1) WHERE name = ?2",
+                [table, column], |r| r.get(0),
+            ).optional()?;
+            if let Some(existing) = existing {
+                if !existing.eq_ignore_ascii_case(ty.trim_end_matches(';')) {
+                    return Err(AppError::Db(format!("Неожиданный тип колонки {table}.{column}")));
+                }
+                continue;
+            }
+        }
+        pending.push_str(line);
+        pending.push('\n');
+    }
+    Ok(conn.execute_batch(&pending)?)
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let version = schema_version(&tx)?;
+    for &(target, sql) in MIGRATIONS {
+        if target > version {
+            apply_migration(&tx, target, sql)?;
+            if target == 11 {
+                freeze_legacy_maps(&tx)?;
+            }
+            tx.pragma_update(None, "user_version", target)?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// Старые партии хранили только ID карты. Сохраняем её в том же формате,
+// что и при первом бане в новом матче, до следующей правки библиотеки.
+fn freeze_legacy_maps(conn: &Connection) -> Result<()> {
+    let ids = conn
+        .prepare("SELECT DISTINCT beatmap_id FROM match_slots WHERE beatmap_json IS NULL AND beatmap_id IS NOT NULL")?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut update = conn.prepare(
+        "UPDATE match_slots SET beatmap_json = ?1 WHERE beatmap_id = ?2 AND beatmap_json IS NULL",
+    )?;
+    for id in ids {
+        if let Some(map) = beatmaps::get(conn, id)? {
+            update.execute(rusqlite::params![serde_json::to_string(&map)?, id])?;
+        }
+    }
+    Ok(())
+}
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -96,42 +172,14 @@ impl Db {
             }
         }
 
-        let conn = Connection::open(path)?;
-
-        // journal_mode возвращает строку, поэтому только через execute_batch/query_row.
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-
-        let db = Db {
-            conn: Mutex::new(conn),
-        };
-        db.migrate()?;
-        Ok(db)
-    }
-
-    /// Читает user_version и применяет все миграции, версия которых выше текущей.
-    pub fn migrate(&self) -> Result<()> {
-        let conn = self.lock()?;
-
-        let mut version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-
-        for (target, sql) in MIGRATIONS {
-            if *target <= version {
-                continue;
-            }
-            // Без явной транзакции: внутри схемы есть PRAGMA journal_mode,
-            // которую SQLite не отдаёт менять в открытой транзакции.
-            conn.execute_batch(sql)?;
-            conn.execute_batch(&format!("PRAGMA user_version = {target};"))?;
-            version = *target;
-        }
-
+        let version = schema_version(&conn)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         if version < TARGET_VERSION {
-            return Err(AppError::Db(format!(
-                "База осталась на версии {version}, а нужна {TARGET_VERSION}"
-            )));
+            migrate(&mut conn)?;
         }
-        Ok(())
+        Ok(Db { conn: Mutex::new(conn) })
     }
 
     /// Доступ к соединению для чтения и одиночных записей.
@@ -149,24 +197,25 @@ impl Db {
         Ok(out)
     }
 
-    /// Заменяет соединение на новое — файл под ним могли подменить при
-    /// импорте базы. Мьютекс уже даёт изменчивость из-под `&self`, старое
-    /// соединение закрывается тем же присваиванием.
-    pub fn reopen(&self, path: impl AsRef<Path>) -> Result<()> {
-        let fresh = Db::open(path)?;
-        let mut guard = self.lock()?;
-        *guard = fresh
-            .conn
-            .into_inner()
-            .map_err(|_| AppError::Db("Соединение с базой повреждено после сбоя".into()))?;
-        Ok(())
-    }
-
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| AppError::Db("Соединение с базой повреждено после сбоя".into()))
     }
+}
+
+/// Одна операция может вызываться и из IPC-транзакции, и напрямую.
+/// Ошибка на любом шаге отменяет всю операцию.
+pub(super) fn atomic<T, E: From<rusqlite::Error>>(
+    conn: &Connection, f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    if !conn.is_autocommit() {
+        return f();
+    }
+    let tx = conn.unchecked_transaction()?;
+    let result = f()?;
+    tx.commit()?;
+    Ok(result)
 }
 
 /// Текущее время в RFC3339 (UTC) — единый формат для всех колонок с датами.

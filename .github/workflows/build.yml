@@ -4,11 +4,12 @@ name: windows-build
 # SmartScreen может предупредить о неизвестном издателе — это ожидаемо.
 on:
   workflow_dispatch:
+  pull_request:
   push:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -22,7 +23,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
       - uses: dtolnay/rust-toolchain@stable
@@ -35,8 +36,23 @@ jobs:
       - name: Зависимости фронта
         run: pnpm install --frozen-lockfile
 
+      - name: Проверка TypeScript
+        run: pnpm typecheck
+
+      - name: ESLint
+        run: pnpm lint
+
+      - name: Тесты интерфейса
+        run: pnpm test
+
+      - name: Сборка интерфейса и страницы зрителя
+        run: pnpm build
+
+      - name: Тесты Rust, регрессии и проверка встроенной страницы эфира
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --features custom-protocol
+
       - name: Сборка приложения
-        run: pnpm tauri build
+        run: pnpm tauri build -- --locked
 
       - name: Собрать файлы для выкладки
         shell: pwsh
@@ -48,17 +64,40 @@ jobs:
           Copy-Item $setup.FullName out/osu-cup-0.1.0-setup.exe
           Get-ChildItem out | Format-Table Name, Length
 
-      # Релиз «windows-build» перекатывается на каждый билд: одна свежая
-      # сборка всегда лежит по одному адресу.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-build
+          path: out/*.exe
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    concurrency: windows-build-release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-build
+          path: out
+
       - name: Выложить релиз windows-build
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release delete windows-build --yes --cleanup-tag 2>$null
+          gh release view windows-build 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload windows-build out/*.exe --clobber
+            exit $LASTEXITCODE
+          }
           gh release create windows-build `
             out/osu-cup-0.1.0-portable.exe `
             out/osu-cup-0.1.0-setup.exe `
+            --target $env:GITHUB_SHA `
             --title "Сборка Windows" `
             --notes "Автосборка из main.`n`n- portable — один exe, запускается сразу (нужен WebView2, он уже есть в Windows 10/11).`n- setup — установщик.`n`nWindows может предупредить о неизвестном издателе: сборка не подписана." `
             --prerelease

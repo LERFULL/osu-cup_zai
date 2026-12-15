@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button, Field, Modal, Switch } from '@/components';
+import { isTauri } from '@/lib/host';
 import { money } from '@/lib/format';
 import * as ipc from '@/lib/ipc';
 import type { PrizeConfig, PrizeEngine, PrizeView } from '@/lib/types';
@@ -43,12 +44,12 @@ const ENGINE_TITLE: Record<PrizeEngine['kind'], string> = {
 
 /** Движок под кнопку: свежий, с дефолтами под свой вид. */
 function engineOf(kind: PrizeEngine['kind'], shares: number[], players: number): PrizeEngine {
-  if (kind === 'bounty') {
-    // Голов столько, сколько игроков: лишние сиды — пустая трата процентов.
+  if (kind === 'bounty' || kind === 'places') {
+    // Платные места и награды за игроков не должны выходить за состав.
     const fit = shares.slice(0, Math.max(2, players));
     const sum = fit.reduce((a, b) => a + b, 0);
     const fixed = sum === 100 ? fit : renormalize(fit);
-    return { kind, shares: fixed, growth: 200, lowerDiscount: 50, rollover: false };
+    return { kind, shares: fixed, growth: 200, lowerDiscount: players <= 4 ? 100 : 50, rollover: false };
   }
   return {
     kind,
@@ -112,97 +113,113 @@ export function Prize(ctx: EditorCtx) {
   const [config, setConfig] = useState<PrizeConfig>(() => t.prize ?? emptyConfig(t.players.length));
   const [view, setView] = useState<PrizeView | null>(null);
   const [open, setOpen] = useState(false);
-  const timer = useRef<number | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const live = t.status === 'running' || t.status === 'stopped';
+  const locked = !isTauri() ? 'В браузере показан пример. Расчёт доступен в приложении.'
+    : t.status === 'finished' ? 'Для изменения фонда сначала отмени итоговый расчёт.'
+      : live && !emergency ? 'Для изменения фонда включи аварийную правку.' : null;
 
-  // Турнир перечитали после чужой правки — подхватываем сохранённое.
+  // Один черновик на весь диалог. Результат устаревшего расчёта не заменяет новый.
   useEffect(() => {
-    if (t.prize !== null) setConfig(t.prize);
-  }, [t.prize]);
+    let alive = true;
+    const task = open ? ipc.prizePreview(id, config) : ipc.prizeState(id);
+    void task.then((v) => {
+      if (alive) setView(v);
+    }, (e: unknown) => {
+      if (alive) {
+        setView(null);
+        setError(String(e));
+      }
+    });
+    return () => { alive = false; };
+  }, [id, t.prize, open, config]);
 
-  // Первое чтение фонда — без него и проверки нет.
-  useEffect(() => {
-    void ipc.prizeState(id).then((v) => setView(v));
-  }, [id]);
-
-  const has = t.prize !== null;
-
-  /** Применить правку: сохранить и тут же получить пересчитанный вид. */
   function apply(patch: (c: PrizeConfig) => void) {
-    const next = clone(config);
-    patch(next);
-    setConfig(next);
-    run(async () => {
-      const v = await ipc.setTournamentPrize(id, next, emergency);
-      setView(v);
+    setError(null);
+    setConfig((previous) => {
+      const next = clone(previous);
+      patch(next);
+      return next;
     });
   }
 
-  /** Правка одного числа без пересохранения на каждый символ. */
   function commitNumber(raw: string, patch: (c: PrizeConfig, value: number) => void) {
-    const value = Math.round(Number(raw));
-    if (!Number.isFinite(value) || value < 0) return;
-    if (timer.current !== null) window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => apply((c) => patch(c, value)), 500);
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 0 || !raw.trim()) {
+      setError('Введи целое неотрицательное число');
+      return;
+    }
+    apply((c) => patch(c, value));
   }
 
-  if (!has) {
-    return (
-      <>
-        <div className={s.sub}>
-          Необязательный: без фонда всё работает как раньше. Деньги считаются
-          сами и видны в эфире.
-        </div>
-        <div className={s.buttons}>
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => {
-              const fresh = emptyConfig(t.players.length);
-              setConfig(fresh);
-              setOpen(true);
-              run(async () => {
-                const v = await ipc.setTournamentPrize(id, fresh, emergency);
-                setView(v);
-              });
-            }}
-          >
-            + Призовой фонд
-          </Button>
-        </div>
-      </>
-    );
+  function save() {
+    if (locked || saving || error !== null) return;
+    setSaving(true);
+    run(async () => {
+      try {
+        await ipc.setTournamentPrize(id, config, emergency);
+        setOpen(false);
+      } catch (e) {
+        setError(String(e));
+        throw e;
+      } finally {
+        setSaving(false);
+      }
+    });
   }
 
   const problems = view?.problems ?? [];
 
   return (
     <>
-      <div className={s.summary}>
+      {t.prize === null ? (
+        <div className={s.sub}>Призовой фонд не задан. Турнир можно провести без выплат.</div>
+      ) : <div className={s.summary}>
         <div className={s.sumRow}>
           <span className={s.sumLabel}>фонд</span>
-          <span className={s.sumValue}>{money(config.fund)}</span>
+          <span className={s.sumValue}>{money(t.prize.fund + t.prize.jackpotIn)}</span>
         </div>
         <div className={s.sumRow}>
           <span className={s.sumLabel}>движок</span>
-          <span className={s.sumValue}>{ENGINE_TITLE[config.engine.kind]}</span>
+          <span className={s.sumValue}>{ENGINE_TITLE[t.prize.engine.kind]}</span>
         </div>
         <div className={s.sumRow}>
           <span className={s.sumLabel}>надстройки</span>
-          <span className={s.sumNote}>{addonsBrief(config)}</span>
+          <span className={s.sumNote}>{addonsBrief(t.prize)}</span>
         </div>
+        {view?.finished && (
+          <>
+            <div className={s.sumRow}>
+              <span className={s.sumLabel}>игрокам</span>
+              <span className={s.sumValue}>{money(view.fundEffective - view.remainder)}</span>
+            </div>
+            <div className={s.sumRow}>
+              <span className={s.sumLabel}>{t.prize.addons.jackpot ? 'в джекпот' : 'остаток'}</span>
+              <span className={s.sumValue}>{money(view.remainder)}</span>
+            </div>
+            {view.bestMatch && <div className={s.sub}>Лучший матч · {view.bestMatch.label}</div>}
+          </>
+        )}
         {view !== null ? (
           <div className={view.check.ok && problems.length === 0 ? s.ok : s.bad}>
             {view.check.ok && problems.length === 0 ? '✓ ' : '⚠ '}
             {problems.length > 0 ? problems[0] : view.check.text}
           </div>
         ) : null}
-      </div>
+      </div>}
 
-      <div className={s.buttons}>
-        <Button size="sm" variant="primary" onClick={() => setOpen(true)}>
-          Настроить фонд
-        </Button>
-      </div>
+      {locked ? <div className={s.sub}>{locked}</div> : (
+        <div className={s.buttons}>
+          <Button size="sm" variant="primary" onClick={() => {
+            setConfig(t.prize ?? emptyConfig(t.players.length));
+            setError(null);
+            setOpen(true);
+          }}>
+            {t.prize ? 'Настроить фонд' : '+ Призовой фонд'}
+          </Button>
+        </div>
+      )}
 
       {open ? (
         <PrizeDialog
@@ -211,7 +228,10 @@ export function Prize(ctx: EditorCtx) {
           view={view}
           apply={apply}
           commit={commitNumber}
-          onClose={() => setOpen(false)}
+          saving={saving}
+          error={error}
+          onSave={save}
+          onClose={() => { if (!saving) setOpen(false); }}
         />
       ) : null}
     </>
@@ -226,11 +246,14 @@ interface DialogProps {
   view: PrizeView | null;
   apply: (patch: (c: PrizeConfig) => void) => void;
   commit: (raw: string, patch: (c: PrizeConfig, value: number) => void) => void;
+  saving: boolean;
+  error: string | null;
+  onSave: () => void;
   onClose: () => void;
 }
 
 /** Компактный диалог: сумма, движок, надстройки и пример внизу. */
-function PrizeDialog({ ctx, config, view, apply, commit, onClose }: DialogProps) {
+function PrizeDialog({ ctx, config, view, apply, commit, saving, error, onSave, onClose }: DialogProps) {
   const t = ctx.t;
   const bountyEngine = config.engine.kind === 'bounty';
 
@@ -238,15 +261,19 @@ function PrizeDialog({ ctx, config, view, apply, commit, onClose }: DialogProps)
     <Modal
       wide
       title="Призовой фонд"
-      note="Каждая правка сразу сохраняется и пересчитывает проверку. Внизу — пример того, как деньги себя поведут в турнире."
+      note="Проверь распределение и сохрани все изменения вместе. Закрытие окна отменит правки."
       onClose={onClose}
       footer={
         <>
-          <Button size="sm" variant="ghost" onClick={() => apply((c) => (c.fund = 0))}>
-            Снять фонд
-          </Button>
-          <Button size="sm" variant="primary" onClick={onClose}>
-            Готово
+          {error && <span className={s.err} role="alert">{error}</span>}
+          {t.prize !== null && config.fund > 0 && (
+            <Button size="sm" variant="ghost" disabled={saving} onClick={() => apply((c) => (c.fund = 0))}>
+              Снять фонд
+            </Button>
+          )}
+          <Button size="sm" disabled={saving} onClick={onClose}>Отмена</Button>
+          <Button size="sm" variant={config.fund > 0 ? 'primary' : 'danger'} disabled={saving || error !== null} onClick={onSave}>
+            {config.fund > 0 ? 'Сохранить' : 'Подтвердить снятие'}
           </Button>
         </>
       }
@@ -257,7 +284,7 @@ function PrizeDialog({ ctx, config, view, apply, commit, onClose }: DialogProps)
           label="Фонд, ₽"
           type="number"
           min={0}
-          step={500}
+          step={1}
           key={`fund-${config.fund}`}
           defaultValue={config.fund}
           hint="остаток округления идёт первому месту"
@@ -268,8 +295,8 @@ function PrizeDialog({ ctx, config, view, apply, commit, onClose }: DialogProps)
           <b className={(view?.engineShare ?? 0) < 0 ? s.bad : undefined}>
             {money(view?.engineShare ?? 0)}
           </b>
-          {config.addons.jackpot && view !== null ? (
-            <span>джекпот вкатан: {money(config.jackpotIn)}</span>
+          {config.jackpotIn > 0 ? (
+            <span>Из джекпота · {money(config.jackpotIn)}</span>
           ) : null}
         </div>
       </div>
@@ -279,10 +306,7 @@ function PrizeDialog({ ctx, config, view, apply, commit, onClose }: DialogProps)
         <h3 className={s.groupTitle}>Движок — ровно один</h3>
         <div className={s.chips}>
           {ENGINES.map((e) => {
-            const on =
-              config.engine.kind === e.kind &&
-              (e.kind !== 'places' || config.engine.shares.join(',') === e.shares.join(',')) &&
-              (e.kind !== 'bounty' || config.engine.shares.join(',') === e.shares.join(','));
+            const on = config.engine.kind === e.kind;
             return (
               <button
                 key={e.title}
@@ -384,10 +408,17 @@ function PrizeDialog({ ctx, config, view, apply, commit, onClose }: DialogProps)
                 c.addons.underdog = v;
               })
             }
-            note="Победа над более сильным сидом платит ступенью: ×1.5, ×2, ×3 — умножает цену победы в матче"
+            note="Множители ×1,5, ×2 и ×3 оплачиваются из резерва. Неиспользованная часть остаётся в остатке фонда."
           >
             Множитель за андердога
           </Switch>
+        ) : null}
+
+        {view && view.underdogReserve > 0 ? (
+          <div className={s.addonRow}>
+            <span className={s.rowName}>Резерв на множители внутри фонда</span>
+            <span className={s.rowValue}>{money(view.underdogReserve)}</span>
+          </div>
         ) : null}
 
         <Switch
@@ -677,8 +708,8 @@ function MapsEditor({ config, view, apply }: Omit<EngineProps, 'commit'>) {
       )}
       {view?.spread != null ? (
         <div className={s.hint}>
-          Разброс фонда: от {money(view.spread.min)} до {money(view.spread.max)} — итог гуляет в
-          пределах числа сыгранных карт.
+          За полные матчи и надстройки выйдет от {money(view.spread.min)} до {money(view.spread.max)}.
+          Фонда хватит, даже если каждый матч дойдёт до решающей карты.
         </div>
       ) : null}
     </section>
@@ -1051,8 +1082,8 @@ function MoneyExample({ config, view }: { config: PrizeConfig; view: PrizeView |
         <div className={s.wfFund}>
           <span className={s.wfFundLabel}>фонд</span>
           <b className={s.wfFundSum}>{money(fund)}</b>
-          {config.addons.jackpot && view.jackpotNow > 0 ? (
-            <span className={s.wfFundNote}>джекпот вкатан: {money(view.jackpotNow)}</span>
+          {config.jackpotIn > 0 ? (
+            <span className={s.wfFundNote}>Из джекпота · {money(config.jackpotIn)}</span>
           ) : null}
         </div>
 

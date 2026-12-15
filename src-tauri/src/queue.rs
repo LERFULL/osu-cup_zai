@@ -90,6 +90,7 @@ impl RateLimiter {
 pub struct BatchRegistry {
     active: Mutex<Option<String>>,
     cancelled: Mutex<Vec<String>>,
+    cancel_notify: tokio::sync::Notify,
 }
 
 impl BatchRegistry {
@@ -102,6 +103,7 @@ impl BatchRegistry {
         if active.as_deref() == Some(batch_id) {
             *active = None;
         }
+        self.cancelled.lock().await.retain(|id| id != batch_id);
     }
 
     pub async fn active(&self) -> Option<String> {
@@ -109,7 +111,17 @@ impl BatchRegistry {
     }
 
     pub async fn cancel(&self, batch_id: &str) {
-        self.cancelled.lock().await.push(batch_id.to_string());
+        if self.active.lock().await.as_deref() == Some(batch_id) {
+            self.cancelled.lock().await.push(batch_id.to_string());
+            self.cancel_notify.notify_one();
+        }
+    }
+
+    /// Единственный обработчик очереди ждёт и сетевой запрос, и отмену.
+    pub async fn wait_cancelled(&self, batch_id: &str) {
+        while !self.is_cancelled(batch_id).await {
+            self.cancel_notify.notified().await;
+        }
     }
 
     pub async fn is_cancelled(&self, batch_id: &str) -> bool {

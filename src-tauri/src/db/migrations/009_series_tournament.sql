@@ -5,4 +5,4 @@ ALTER TABLE series ADD COLUMN tournament_id INTEGER REFERENCES tournaments(id) O
 
 -- На один турнир — одна привязанная серия: без этого ограничення «привязка
 -- к турниру» быстро превратилась бы в decoration.
-CREATE UNIQUE INDEX ix_series_tournament ON series(tournament_id) WHERE tournament_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ix_series_tournament ON series(tournament_id) WHERE tournament_id IS NOT NULL;

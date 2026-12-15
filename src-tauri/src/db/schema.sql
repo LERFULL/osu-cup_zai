@@ -1,9 +1,6 @@
 -- osu!cup — схема локальной базы.
 -- Версия схемы хранится в user_version, миграции применяются по возрастанию.
 
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
 -- ─────────────────────────────────────────────────────────────── карты
 
 CREATE TABLE IF NOT EXISTS beatmaps (

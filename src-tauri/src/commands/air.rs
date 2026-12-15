@@ -72,7 +72,7 @@ pub async fn air_lobby_start(
     room_id: Option<i64>,
 ) -> Result<()> {
     let bound = state.db.with(|conn| Ok(db::binding(conn, match_id)?))?;
-    let room = room_id.or(bound.0).ok_or_else(|| {
+    let room = room_id.or(bound).ok_or_else(|| {
         AppError::Other("У матча нет привязанного лобби — сначала вставь ссылку на матч".into())
     })?;
     let inner = Arc::clone(&state);
@@ -83,9 +83,9 @@ pub async fn air_lobby_start(
 #[tauri::command]
 pub async fn air_lobby_stop(
     state: State<'_, Arc<AppState>>,
-    match_id: Option<i64>,
+    match_id: i64,
 ) -> Result<()> {
-    state.lobby.stop(match_id).await
+    state.lobby.stop(Some(match_id)).await
 }
 
 /// Номер лобби матча. Вводится один раз при старте матча, поле необязательное.
@@ -100,32 +100,26 @@ pub async fn set_match_lobby(
     id: i64,
     room_id: Option<i64>,
 ) -> Result<()> {
-    state
-        .db
-        .with_tx(|tx| Ok(db::set_lobby(tx, id, room_id)?))?;
-    match room_id {
-        Some(room) => {
-            // Завершённый матч читать незачем: результат уже в сетке.
-            let (_, status) = state.db.with(|conn| Ok(db::binding(conn, id)?))?;
-            if status != "finished" {
-                let inner = Arc::clone(&state);
-                state.lobby.start(&app, inner, id, room).await?;
-            }
-        }
-        None => state.lobby.stop(Some(id)).await?,
-    }
-    Ok(())
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| Ok(db::set_lobby(tx, id, room_id)?))
+    }, false).await
 }
 
 /// Идёт ли опрос по этому матчу. Экран матча показывает это одной строкой,
 /// чтобы «привязал и ничего не происходит» перестало быть загадкой.
 #[tauri::command]
 pub async fn lobby_running(state: State<'_, Arc<AppState>>, match_id: i64) -> Result<bool> {
-    Ok(state
-        .lobby
-        .status()
-        .await
-        .is_some_and(|l| l.match_id == match_id && l.polling))
+    let active = state.db.with(|conn| Ok(db::binding(conn, match_id)?.is_some()))?;
+    Ok(active && state.lobby.polling(match_id).await)
+}
+
+/// При открытии экрана первое событие могло уже пройти.
+#[tauri::command]
+pub async fn lobby_snapshot(
+    state: State<'_, Arc<AppState>>,
+    match_id: i64,
+) -> Result<Option<crate::air::lobby::LobbyUpdate>> {
+    state.lobby.snapshot(&state, match_id).await
 }
 
 /// Все матчи, у которых лобби привязано прямо сейчас: экран видит, что сбор

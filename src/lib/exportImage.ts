@@ -5,7 +5,7 @@
 // тем же canvas — раскладку берём готовую из bracketLayout, ту же, что рисует
 // экран турнира. Один пресет, без настроек: тёмная тема, как в приложении.
 
-import type { Bracket, BracketSide, Match, Pool, TournamentPlayer } from './types';
+import type { Bracket, BracketSide, Match, MatchState, Pool, TournamentPlayer } from './types';
 import { coverUrl } from './format';
 import { derive, modsFor } from './derive';
 import { CARD_H, COL_W, layoutBracket } from './bracketLayout';
@@ -381,6 +381,57 @@ function cut(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): str
     out = out.slice(0, -1);
   }
   return `${out}…`;
+}
+
+// Матч целиком помещается в PNG, даже если список пришлось бы прокручивать.
+export async function renderMatchImage(m: MatchState): Promise<Blob> {
+  await fontsReady();
+  const canvas = document.createElement('canvas');
+  const width = 1200;
+  const rows = m.rows.filter((r) => r.state.kind !== 'free' && r.state.kind !== 'locked');
+  canvas.width = width;
+  canvas.height = 246 + 66 * rows.length;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Не удалось создать картинку матча');
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, width, canvas.height);
+  ctx.textBaseline = 'middle';
+  const player = (id: number | null) => m.players.find((p) => p.playerId === id);
+  const text = (label: string, x: number, y: number, max: number, color: string,
+    font: string, align: CanvasTextAlign = 'left') => {
+    ctx.font = font;
+    ctx.textAlign = align;
+    ctx.fillStyle = color;
+    ctx.fillText(cut(ctx, label, max), x, y);
+  };
+  const center = width / 2;
+  const round = m.bracket === 'grand' ? 'Гранд-финал' :
+    `${m.bracket === 'upper' ? 'Верхняя' : 'Нижняя'} сетка · раунд ${m.round}`;
+  text(m.tournamentName, PAD, 46, 690, TEXT, `800 27px ${SANS}`);
+  text(round, width - PAD, 46, 400, MUTED, `600 22px ${SANS}`, 'right');
+  const a = player(m.playerA);
+  const b = player(m.playerB);
+  text(a?.nickname ?? '—', PAD, 116, 390, a?.color ?? TEXT, `800 39px ${SANS}`);
+  text(b?.nickname ?? '—', width - PAD, 116, 390, b?.color ?? TEXT, `800 39px ${SANS}`, 'right');
+  const score = m.isWalkover ? 'W/O' : `${m.scoreA + m.bonusA} : ${m.scoreB + m.bonusB}`;
+  text(score, center, 116, 270, TEXT, `600 54px ${MONO}`, 'center');
+  const winner = player(m.winnerId);
+  const status = winner ? `Победитель — ${winner.nickname}` : `До ${m.target} побед`;
+  const detail = m.isWalkover ? ' · техническая победа' : m.isManualEdit ? ' · ручной счёт' : '';
+  text(status + detail, center, 179, width - PAD * 2, MUTED, `600 23px ${SANS}`, 'center');
+  rows.forEach(({ state, slotLabel, beatmap, mod }, i) => {
+    const y = 241 + i * 66;
+    ctx.fillStyle = CARD;
+    roundRect(ctx, PAD, y - 29, width - PAD * 2, 58, 12);
+    ctx.fill();
+    text(slotLabel, PAD + 20, y, 100, MOD_HEX[mod] ?? TEXT, `600 22px ${MONO}`);
+    const title = beatmap ? `${beatmap.artist} — ${beatmap.title} [${beatmap.version}]` : '—';
+    text(title, PAD + 130, y, 654, TEXT, `600 21px ${SANS}`);
+    const who = state.kind === 'played' ? player(state.winner) : undefined;
+    const result = state.kind === 'banned' ? 'Бан' : state.kind === 'playing' ? 'Играется' : who?.nickname;
+    text(result ?? '—', width - PAD - 20, y, 275, who?.color ?? MUTED, `700 21px ${SANS}`, 'right');
+  });
+  return canvasBlob(canvas);
 }
 
 // ─────────────────────────────────────────────────────────── сетка

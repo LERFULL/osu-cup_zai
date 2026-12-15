@@ -5,7 +5,7 @@
 -- результатов матча — эти таблицы живут для турнирного профиля игрока, а не
 -- для счёта на сетке.
 
-CREATE TABLE lobby_games (
+CREATE TABLE IF NOT EXISTS lobby_games (
     id INTEGER PRIMARY KEY,
     match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
     -- Номер игры в лобби osu!: он же защита от двойной записи.
@@ -20,9 +20,9 @@ CREATE TABLE lobby_games (
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX ix_lobby_games_match ON lobby_games(match_id);
+CREATE INDEX IF NOT EXISTS ix_lobby_games_match ON lobby_games(match_id);
 
-CREATE TABLE lobby_scores (
+CREATE TABLE IF NOT EXISTS lobby_scores (
     id INTEGER PRIMARY KEY,
     game_id INTEGER NOT NULL REFERENCES lobby_games(id) ON DELETE CASCADE,
     -- id профиля osu!: сопоставление с игроком турнира идёт по нему.
@@ -40,4 +40,4 @@ CREATE TABLE lobby_scores (
     UNIQUE(game_id, osu_user_id)
 );
 
-CREATE INDEX ix_lobby_scores_user ON lobby_scores(osu_user_id);
+CREATE INDEX IF NOT EXISTS ix_lobby_scores_user ON lobby_scores(osu_user_id);

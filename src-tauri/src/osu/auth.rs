@@ -153,7 +153,7 @@ async fn request_token(
         .send()
         .await
         .map_err(|e| {
-            if e.is_connect() || e.is_timeout() {
+            if e.is_connect() || e.is_timeout() || e.is_body() {
                 AppError::Offline
             } else {
                 AppError::from(e)

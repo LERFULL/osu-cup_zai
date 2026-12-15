@@ -26,6 +26,14 @@ pub async fn set_match_pool(
 }
 
 #[tauri::command]
+pub async fn start_match(state: State<'_, Arc<AppState>>, id: i64) -> Result<MatchState> {
+    state.db.with_tx(|tx| {
+        db::start(tx, id)?;
+        Ok(db::state(tx, id)?)
+    })
+}
+
+#[tauri::command]
 pub async fn set_match_first_ban(
     state: State<'_, Arc<AppState>>,
     id: i64,
@@ -63,40 +71,49 @@ pub async fn pick_slot(
 
 #[tauri::command]
 pub async fn record_result(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     id: i64,
     winner_id: i64,
 ) -> Result<MatchState> {
-    state.db.with_tx(|tx| {
-        db::result(tx, id, winner_id)?;
-        Ok(db::state(tx, id)?)
-    })
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| {
+            db::result(tx, id, winner_id)?;
+            Ok(db::state(tx, id)?)
+        })
+    }, false).await
 }
 
 #[tauri::command]
-pub async fn undo_match_action(state: State<'_, Arc<AppState>>, id: i64) -> Result<MatchState> {
-    state.db.with_tx(|tx| {
-        db::undo(tx, id)?;
-        Ok(db::state(tx, id)?)
-    })
+pub async fn undo_match_action(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, id: i64) -> Result<MatchState> {
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| {
+            db::undo(tx, id)?;
+            Ok(db::state(tx, id)?)
+        })
+    }, false).await
 }
 
 #[tauri::command]
 pub async fn set_match_walkover(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     id: i64,
     winner_id: i64,
     emergency: bool,
 ) -> Result<MatchState> {
-    state.db.with_tx(|tx| {
-        db::walkover(tx, id, winner_id, emergency)?;
-        Ok(db::state(tx, id)?)
-    })
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| {
+            db::walkover(tx, id, winner_id, emergency)?;
+            Ok(db::state(tx, id)?)
+        })
+    }, false).await
 }
 
 /// Ручной счёт — на случай, когда матч сыграли не через приложение.
 #[tauri::command]
 pub async fn set_match_manual_result(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     id: i64,
     winner_id: i64,
@@ -104,10 +121,12 @@ pub async fn set_match_manual_result(
     score_b: i64,
     emergency: bool,
 ) -> Result<MatchState> {
-    state.db.with_tx(|tx| {
-        db::set_manual_result(tx, id, winner_id, score_a, score_b, emergency)?;
-        Ok(db::state(tx, id)?)
-    })
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| {
+            db::set_manual_result(tx, id, winner_id, score_a, score_b, emergency)?;
+            Ok(db::state(tx, id)?)
+        })
+    }, false).await
 }
 
 /// Что случится, если снести результат матча. Считается до правки, а не
@@ -120,27 +139,33 @@ pub async fn match_impact(state: State<'_, Arc<AppState>>, id: i64) -> Result<Ed
 /// Снос результата: матч возвращается в ожидание, сетка ниже сбрасывается.
 #[tauri::command]
 pub async fn reset_match(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     id: i64,
     emergency: bool,
 ) -> Result<MatchState> {
-    state.db.with_tx(|tx| {
-        db::reset(tx, id, emergency)?;
-        Ok(db::state(tx, id)?)
-    })
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| {
+            db::reset(tx, id, emergency)?;
+            Ok(db::state(tx, id)?)
+        })
+    }, false).await
 }
 
 /// Замена участника в конкретном месте сетки.
 #[tauri::command]
 pub async fn replace_match_player(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     id: i64,
     slot: String,
     player_id: i64,
     emergency: bool,
 ) -> Result<MatchState> {
-    state.db.with_tx(|tx| {
-        db::replace_player(tx, id, &slot, player_id, emergency)?;
-        Ok(db::state(tx, id)?)
-    })
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| {
+            db::replace_player(tx, id, &slot, player_id, emergency)?;
+            Ok(db::state(tx, id)?)
+        })
+    }, false).await
 }

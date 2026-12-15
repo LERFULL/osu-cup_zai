@@ -41,7 +41,6 @@ impl AppState {
 
         let db_path = data_dir.join("osucup.sqlite");
         let db = Db::open(&db_path)?;
-        db.migrate()?;
 
         // Счётчик запусков и автобэкап — до первого обращения экранов:
         // копия должна успеть случиться, даже если дальше что-то сломается.

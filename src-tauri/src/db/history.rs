@@ -15,7 +15,7 @@ use serde::Serialize;
 use super::matches as matches_db;
 use super::tournaments as tournaments_db;
 use crate::db::Db;
-use crate::model::{Bracket, Match};
+use crate::model::{Bracket, ByRound, Match, PrizeConfig};
 
 // ─────────────────────────────────────────────────── структуры для фронта
 
@@ -363,7 +363,26 @@ pub fn export_tournament(conn: &Connection, id: i64) -> Result<String> {
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("снимок турнира оказался не объектом"))?;
 
+    anyhow::ensure!(t.status == "finished", "Перенести в историю можно только завершённый турнир");
     obj.insert("name".into(), serde_json::Value::String(t.name.clone()));
+    obj.insert("targetScore".into(), serde_json::to_value(t.target_score)?);
+    obj.insert("bansPerRound".into(), serde_json::to_value(t.bans_per_round)?);
+    obj.insert("noRepeatPool".into(), t.no_repeat_pool.into());
+    obj.insert("byeSeeds".into(), serde_json::to_value(t.bye_seeds)?);
+    obj.insert("poolByRound".into(), serde_json::to_value(t.pool_by_round)?);
+    // Локальные пути, заметки и сырые скоры лобби остаются в резервной базе.
+    obj.remove("lobbyGames");
+    obj.remove("lobbyScores");
+    if let Some(slots) = obj.get_mut("slots").and_then(|v| v.as_array_mut()) {
+        for slot in slots {
+            if let Some(map) = slot.get_mut("map").and_then(|m| m.as_object_mut()) {
+                for key in ["coverPath", "previewPath", "note", "labels"] {
+                    map.remove(key);
+                }
+                map.insert("labels".into(), serde_json::json!([]));
+            }
+        }
+    }
     obj.insert(
         "prize".into(),
         match &t.prize {
@@ -402,55 +421,117 @@ pub fn export_tournament(conn: &Connection, id: i64) -> Result<String> {
 /// Создаёт новый турнир из снимка. Игроки склеиваются по никам, id матчей
 /// и игроков переразводятся на местные. Возвращает id нового турнира.
 pub fn import_tournament(conn: &Connection, json: &str) -> Result<i64> {
+    super::atomic(conn, || import_snapshot(conn, json))
+}
+
+fn import_snapshot(conn: &Connection, json: &str) -> Result<i64> {
     let root: serde_json::Value = serde_json::from_str(json)?;
     let obj = root
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("в файле нет снимка турнира"))?;
 
-    let name = obj
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Турнир")
-        .trim();
-    anyhow::ensure!(!name.is_empty(), "у турнира должно быть название");
-
-    // Строковые JSON-поля турнира перекладываем как есть.
-    let field = |key: &str| -> String {
-        obj.get(key)
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "null".into())
+    let name = root["name"].as_str().unwrap_or_default().trim();
+    anyhow::ensure!(!name.is_empty(), "У турнира должно быть название");
+    anyhow::ensure!(root["status"] == "finished", "В истории нужен завершённый турнир");
+    let players = root["players"].as_array().filter(|p| p.len() >= 2)
+        .ok_or_else(|| anyhow::anyhow!("Нет состава турнира"))?;
+    let snapshot_matches = root["matches"].as_array().filter(|m| !m.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Нет матчей турнира"))?;
+    let actions = root["actions"].as_array()
+        .ok_or_else(|| anyhow::anyhow!("Нет журнала матчей"))?;
+    let bracket_size = root["bracketSize"].as_i64().unwrap_or_default();
+    anyhow::ensure!((2..=players.len() as i64).contains(&bracket_size), "Неверный размер сетки");
+    // В старых файлах составные поля были JSON-строками, переключатель — 0/1.
+    let field = |key: &str| -> Result<serde_json::Value> {
+        match &root[key] {
+            serde_json::Value::String(raw) => Ok(serde_json::from_str(raw)?),
+            value => Ok(value.clone()),
+        }
     };
-    let prize = obj.get("prize").map(|v| v.to_string());
+    let target: ByRound = serde_json::from_value(field("targetScore")?)?;
+    let bans: ByRound = serde_json::from_value(field("bansPerRound")?)?;
+    let advantage = root["grandAdvantage"].as_i64().unwrap_or(0);
+    let first = root["firstBan"].as_str().unwrap_or("random");
+    super::lifecycle::rules(&target, &bans, advantage, first)?;
+    let no_repeat = match &root["noRepeatPool"] {
+        serde_json::Value::Bool(v) => *v,
+        v if v == 0 => false,
+        v if v == 1 || v.is_null() => true,
+        _ => anyhow::bail!("Неверное правило повтора маппулов"),
+    };
+    let byes: Option<Vec<i64>> = serde_json::from_value(field("byeSeeds")?)?;
+    let mut prize: Option<PrizeConfig> = serde_json::from_value(field("prize")?)?;
+    if let Some(config) = &prize {
+        super::prize::validate_numbers(config)?;
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut places = std::collections::HashSet::new();
+    for p in players {
+        let id = p["playerId"].as_i64().ok_or_else(|| anyhow::anyhow!("Нет номера игрока"))?;
+        anyhow::ensure!(ids.insert(id) && p["nickname"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            "Повтор номера игрока или пустой ник");
+        if let Some(place) = p["placement"].as_i64() {
+            anyhow::ensure!(place > 0 && place <= players.len() as i64 && places.insert(place),
+                            "Некорректные итоговые места");
+        }
+    }
+    let mut matches = HashMap::new();
+    let mut final_count = 0;
+    for m in snapshot_matches {
+        let mid = m["id"].as_i64().ok_or_else(|| anyhow::anyhow!("Нет номера матча"))?;
+        anyhow::ensure!(matches.insert(mid, m).is_none() && m["status"] == "finished"
+            && matches!(m["bracket"].as_str(), Some("upper" | "lower" | "grand"))
+            && m["round"].as_i64().is_some_and(|r| (1..=64).contains(&r)),
+            "Неверный номер, раунд или статус матча");
+        for key in ["playerA", "playerB", "winnerId", "firstBanBy"] {
+            anyhow::ensure!(m[key].is_null() || m[key].as_i64().is_some_and(|p| ids.contains(&p)),
+                "Матч ссылается на неизвестного участника");
+        }
+        anyhow::ensure!(m["playerA"].is_null() || m["playerA"] != m["playerB"], "Игрок играет сам с собой");
+        anyhow::ensure!((m["playerA"].is_null() && m["playerB"].is_null()) ||
+            (!m["winnerId"].is_null() && (m["winnerId"] == m["playerA"] || m["winnerId"] == m["playerB"])),
+            "Неверный победитель матча");
+        if m["nextWin"].is_null() {
+            final_count += 1;
+            anyhow::ensure!(players.iter().any(|p| p["placement"] == 1 && p["playerId"] == m["winnerId"]),
+                "Чемпион не совпадает с победителем финала");
+        }
+    }
+    anyhow::ensure!(final_count == 1, "У турнира должен быть один финал");
+    for m in snapshot_matches {
+        for key in ["nextWin", "nextLose"] {
+            anyhow::ensure!(m[key].is_null() || m[key].as_i64().is_some_and(|id|
+                matches.contains_key(&id) && m["id"] != id), "Неверная ссылка на следующий матч");
+        }
+    }
+    for action in actions {
+        let m = action["matchId"].as_i64().and_then(|id| matches.get(&id))
+            .ok_or_else(|| anyhow::anyhow!("Действие без матча"))?;
+        anyhow::ensure!(matches!(action["type"].as_str(), Some("ban" | "pick" | "result"))
+            && action["n"].as_i64().is_some_and(|n| n > 0), "Некорректное действие матча");
+        for key in ["actorId", "winnerId"] {
+            anyhow::ensure!(action[key].is_null() || action[key] == m["playerA"] || action[key] == m["playerB"],
+                "Действие принадлежит постороннему игроку");
+        }
+    }
 
     conn.execute(
         "INSERT INTO tournaments
            (name, status, bracket_size, target_score, bans_per_round, first_ban,
             no_repeat_pool, pool_by_round, grand_advantage, bye_seeds,
-            created_at, finished_at, prize)
-         VALUES (?1, 'finished', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                 datetime('now'), COALESCE(?10, datetime('now')), ?11)",
+            created_at, finished_at, imported)
+         VALUES (?1, 'finished', ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8,
+                 COALESCE(?9, datetime('now')), COALESCE(?10, datetime('now')), 1)",
         params![
-            format!("{name} (импорт)"),
-            obj.get("bracketSize").and_then(|v| v.as_i64()).unwrap_or(0),
-            field("targetScore"),
-            field("bansPerRound"),
-            obj.get("firstBan").and_then(|v| v.as_str()).unwrap_or("random"),
-            obj.get("noRepeatPool").and_then(|v| v.as_bool()).unwrap_or(true),
-            field("poolByRound"),
-            obj.get("grandAdvantage").and_then(|v| v.as_i64()).unwrap_or(0),
-            field("byeSeeds"),
-            obj.get("finishedAt").and_then(|v| v.as_str()),
-            prize,
+            format!("{name} (импорт)"), bracket_size,
+            serde_json::to_string(&target)?, serde_json::to_string(&bans)?,
+            first, no_repeat, advantage, serde_json::to_string(&byes)?,
+            root["createdAt"].as_str(), root["finishedAt"].as_str(),
         ],
     )?;
     let tournament_id = conn.last_insert_rowid();
 
     // Игроки: сначала разводим id, потом вставляем состав.
-    let empty = Vec::new();
-    let players = obj
-        .get("players")
-        .and_then(|v| v.as_array())
-        .unwrap_or(&empty);
     let mut player_ids: HashMap<i64, i64> = HashMap::new();
 
     for (i, entry) in players.iter().enumerate() {
@@ -511,11 +592,6 @@ pub fn import_tournament(conn: &Connection, json: &str) -> Result<i64> {
 
     // Матчи вставляются в порядке снимка, а связи разводим вторым проходом:
     // ссылка вперёд не может указывать на строку, которой ещё нет.
-    let empty = Vec::new();
-    let snapshot_matches = obj
-        .get("matches")
-        .and_then(|v| v.as_array())
-        .unwrap_or(&empty);
     let mut match_ids: HashMap<i64, i64> = HashMap::new();
 
     for entry in snapshot_matches {
@@ -570,9 +646,39 @@ pub fn import_tournament(conn: &Connection, json: &str) -> Result<i64> {
         )?;
     }
 
-    // Пулы и серии не переносим: на другом компьютере их может не быть,
-    // а матч без маппула в истории читается по счёту и нику.
-    if let Some(actions) = obj.get("actions").and_then(|v| v.as_array()) {
+    // Номера пулов на другом компьютере принадлежат другим объектам.
+    // Исторические слоты хранят всё нужное без привязки к местной библиотеке.
+    if let Some(slots) = obj.get("slots").and_then(|v| v.as_array()) {
+        for s in slots {
+            let mid = s["matchId"].as_i64().and_then(|old| match_ids.get(&old))
+                .ok_or_else(|| anyhow::anyhow!("Неизвестный матч у карты"))?;
+            let mut map: Option<crate::model::Beatmap> = serde_json::from_value(s["map"].clone())?;
+            if let Some(map) = &mut map {
+                map.cover_path = None;
+                map.preview_path = None;
+                anyhow::ensure!(Some(map.beatmap_id) == s["beatmapId"].as_i64(), "Неверный номер карты");
+            }
+            anyhow::ensure!(crate::model::MOD_TAGS.contains(&s["mod"].as_str().unwrap_or_default()),
+                "Неизвестный мод в истории");
+            conn.execute(
+                "INSERT INTO match_slots(match_id, position, slot_label, mod, beatmap_id, beatmap_json,
+                                         star_rating_with_mods) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![mid, s["position"].as_i64(), s["label"].as_str(), s["mod"].as_str(),
+                        s["beatmapId"].as_i64(), map.as_ref().map(serde_json::to_string).transpose()?,
+                        s["stars"].as_f64()],
+            )?;
+        }
+    }
+    if let Some(config) = &mut prize {
+        if let Some(old) = config.best_match_id {
+            let mid = match_ids.get(&old).ok_or_else(|| anyhow::anyhow!("Лучший матч не найден"))?;
+            anyhow::ensure!(matches[&old]["walkover"] != 1, "Техпобеда не может быть лучшим матчем");
+            config.best_match_id = Some(*mid);
+        }
+        conn.execute("UPDATE tournaments SET prize = ?2 WHERE id = ?1",
+            params![tournament_id, serde_json::to_string(config)?])?;
+    }
+    {
         for entry in actions {
             let Some(old_match) = entry.get("matchId").and_then(|v| v.as_i64()) else {
                 continue;
@@ -603,57 +709,58 @@ pub fn import_tournament(conn: &Connection, json: &str) -> Result<i64> {
 
 // ─────────────────────────────────────────────── экспорт и импорт базы
 
-/// Штамп для имени файла: 2026-02-10-180503.
-fn stamp() -> Result<String> {
-    let fmt = time::macros::format_description!(
-        "[year]-[month]-[day]-[hour][minute][second]"
-    );
-    Ok(time::OffsetDateTime::now_utc().format(&fmt)?)
+// SQLite Online Backup читает согласованный снимок вместе с WAL. Публикуем
+// файл только после успешной записи. Незавершённые копии в список не попадают.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(dir: &Path) -> Result<Self> {
+        let path = dir.join(format!(".osucup-{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::File::create_new(&path)?;
+        Ok(Self(path))
+    }
 }
 
-/// Сливает журнал WAL в основной файл. Без чекпоинта копия базы — это вчерашняя
-/// база: свежие записи сидят рядом в -wal.
-fn checkpoint(conn: &Connection) -> Result<()> {
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    Ok(())
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
-/// Копия базы в папку данных. `backups: true` — в папку бэкапов с именем по
-/// штампу, иначе в `exports` для переноса. Возвращает полный путь.
+fn copy_database(conn: &Connection, dir: &Path, name: &str) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = Scratch::new(dir)?;
+    conn.backup(rusqlite::DatabaseName::Main, &tmp.0, None)?;
+    let path = dir.join(name);
+    std::fs::rename(&tmp.0, &path)?;
+    Ok(path)
+}
+
 pub fn export_database(
     conn: &Connection,
     data_dir: &Path,
     db_path: &Path,
     backup: bool,
 ) -> Result<String> {
-    let folder = if backup { "backups" } else { "exports" };
-    let dir = data_dir.join(folder);
-    std::fs::create_dir_all(&dir)?;
-
-    let name = if backup {
-        format!("osucup-{}.db", stamp()?)
+    let path = if backup {
+        data_dir.join("backups").join(backup_database(conn, data_dir, db_path)?)
     } else {
-        "osucup-база.db".to_string()
+        copy_database(conn, &data_dir.join("exports"), "osucup-база.db")?
     };
-    let dst = dir.join(name);
-
-    checkpoint(conn)?;
-    std::fs::copy(db_path, &dst)?;
-    Ok(dst.to_string_lossy().into_owned())
+    Ok(path.to_string_lossy().into_owned())
 }
 
-/// Бэкап в папку данных приложения. Возвращает имя файла.
 pub fn backup_database(
     conn: &Connection,
     data_dir: &Path,
-    db_path: &Path,
+    _db_path: &Path,
 ) -> Result<String> {
-    let dir = data_dir.join("backups");
-    std::fs::create_dir_all(&dir)?;
-    let name = format!("osucup-{}.db", stamp()?);
-
-    checkpoint(conn)?;
-    std::fs::copy(db_path, dir.join(&name))?;
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]-[hour][minute][second]-[subsecond digits:9]"
+    );
+    let stamp = time::OffsetDateTime::now_utc().format(&fmt)?;
+    let name = format!("osucup-{stamp}-{}.db", uuid::Uuid::new_v4());
+    copy_database(conn, &data_dir.join("backups"), &name)?;
     Ok(name)
 }
 
@@ -673,29 +780,63 @@ pub fn list_backups(data_dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Подменяет файл базы содержимым `bytes` и переоткрывает соединение.
-///
-/// Порядок — сначала запись во временное имя и только потом снос: наполовину
-/// скопированный файл не должен становиться рабочей базой.
-fn replace_database(db: &Db, db_path: &Path, bytes: &[u8]) -> Result<()> {
+fn check_integrity(conn: &Connection) -> Result<()> {
+    let outcome: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    anyhow::ensure!(outcome == "ok", "База повреждена: {outcome}");
     anyhow::ensure!(
-        bytes.starts_with(b"SQLite format 3\0"),
-        "в файле нет базы SQLite"
+        !conn.prepare("PRAGMA foreign_key_check")?.exists([])?,
+        "В базе нарушены связи между записями"
     );
+    Ok(())
+}
 
-    let tmp = db_path.with_extension("importing");
-    std::fs::write(&tmp, bytes)?;
+// Сверяем структуру с базой, построенной тем же набором миграций. Проверки
+// одной сигнатуры SQLite или одного user_version для чужого файла недостаточно.
+fn check_schema(conn: &Connection) -> Result<()> {
+    let mut expected = Connection::open_in_memory()?;
+    super::migrate(&mut expected)?;
+    let objects = |db: &Connection| -> rusqlite::Result<Vec<(String, String, String)>> {
+        let mut stmt = db.prepare(
+            "SELECT type, name, sql FROM sqlite_schema
+              WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY type, name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let sql: String = r.get(2)?;
+            Ok((r.get(0)?, r.get(1)?, sql.split_whitespace().collect::<Vec<_>>().join(" ")))
+        })?;
+        rows.collect()
+    };
+    anyhow::ensure!(
+        objects(conn)? == objects(&expected)?,
+        "Структура файла отличается от базы osu!cup"
+    );
+    Ok(())
+}
 
-    // Открытое соединение держит файл: под Windows занятый файл не заменить,
-    // поэтому прежде чем трогать пути, переключаемся на пустую базу в памяти.
-    db.reopen(":memory:")?;
+fn replace_database(db: &Db, db_path: &Path, bytes: &[u8]) -> Result<()> {
+    anyhow::ensure!(bytes.starts_with(b"SQLite format 3\0"), "В файле нет базы SQLite");
+    let dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = Scratch::new(dir)?;
+    std::fs::write(&tmp.0, bytes)?;
+    let mut candidate = Connection::open(&tmp.0)?;
+    let version = super::schema_version(&candidate)?;
+    anyhow::ensure!(version > 0, "В файле нет версии базы osu!cup");
+    check_integrity(&candidate)?;
+    candidate.execute_batch("PRAGMA foreign_keys = ON;")?;
+    super::migrate(&mut candidate)?;
+    check_schema(&candidate)?;
+    check_integrity(&candidate)?;
 
-    let _ = std::fs::remove_file(db_path);
-    let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(db_path.with_extension("sqlite-shm"));
-    std::fs::rename(&tmp, db_path)?;
-
-    db.reopen(db_path)?;
+    // Мьютекс удерживается от резервного копирования до фиксации замены.
+    // SQLite самостоятельно откатывает незавершённый backup при ошибке,
+    // включая нехватку места и занятость базы. Соединение не подменяется.
+    let mut active = db.lock()?;
+    backup_database(&active, dir, db_path)?;
+    let restore = rusqlite::backup::Backup::new(&candidate, &mut active)?;
+    anyhow::ensure!(
+        matches!(restore.step(-1)?, rusqlite::backup::StepResult::Done),
+        "База занята. Повтори восстановление позже"
+    );
     Ok(())
 }
 
@@ -709,16 +850,12 @@ pub fn import_database(db: &Db, db_path: &Path, data: &str) -> Result<()> {
 /// принимает его с фронта.
 pub fn restore_backup(db: &Db, data_dir: &Path, db_path: &Path, name: &str) -> Result<()> {
     anyhow::ensure!(
-        !name.contains(['/', '\\']) && !name.contains(".."),
+        !name.contains(['/', '\\', ':']) && !name.contains("..") && name.ends_with(".db"),
         "непонятное имя бэкапа"
     );
     let path = data_dir.join("backups").join(name);
     anyhow::ensure!(path.exists(), "бэкапа {name} нет");
 
-    // Чекпоинт до копирования: бэкап, снятый секунду назад, уже видит всё,
-    // что писалось до него. with отпускает мьютекс до подмены файла — reopen
-    // внутри захватил бы его второй раз.
-    db.with(|conn| Ok(checkpoint(conn)?))?;
     let bytes = std::fs::read(&path)?;
     replace_database(db, db_path, &bytes)
 }

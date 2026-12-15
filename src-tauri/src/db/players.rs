@@ -259,6 +259,15 @@ pub fn merge(conn: &Connection, keep_id: i64, merge_id: i64) -> Result<Player> {
         "эти игроки играли друг с другом в одном матче — объединить нельзя"
     );
 
+    let common: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tournament_players a
+           JOIN tournament_players b USING(tournament_id)
+           JOIN tournaments t ON t.id = a.tournament_id
+          WHERE a.player_id = ?1 AND b.player_id = ?2
+            AND t.status IN ('seeded', 'running', 'stopped'))",
+        params![keep_id, merge_id], |r| r.get(0),
+    )?;
+    anyhow::ensure!(!common, "Оба игрока уже занимают места в одной сетке");
     // osu! ID забираем, только если у оставшегося своего нет: свой всегда важнее.
     if keep.osu_user_id.is_none() && gone.osu_user_id.is_some() {
         conn.execute(
@@ -320,7 +329,8 @@ pub fn merge(conn: &Connection, keep_id: i64, merge_id: i64) -> Result<Player> {
 pub fn stats(conn: &Connection, id: i64) -> Result<PlayerStats> {
     let (tournaments, tournament_wins) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(placement = 1), 0)
-           FROM tournament_players WHERE player_id = ?1",
+           FROM tournament_players tp JOIN tournaments t ON t.id = tp.tournament_id
+          WHERE player_id = ?1 AND t.status IN ('running','stopped','finished')",
         params![id],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     )?;
@@ -360,7 +370,7 @@ pub fn stats(conn: &Connection, id: i64) -> Result<PlayerStats> {
                 COALESCE(SUM(a.winner_id = ?1), 0) AS won
            FROM match_actions a
            JOIN matches m ON m.id = a.match_id
-           JOIN pool_slots s ON s.pool_id = m.pool_id AND s.slot_label = a.slot_label
+           JOIN match_slots s ON s.match_id = m.id AND s.slot_label = a.slot_label
           WHERE a.type = 'result' AND a.winner_id IS NOT NULL
             AND (m.player_a = ?1 OR m.player_b = ?1)
           GROUP BY s.mod
@@ -390,7 +400,7 @@ pub fn stats(conn: &Connection, id: i64) -> Result<PlayerStats> {
             "SELECT s.beatmap_id
                FROM match_actions a
                JOIN matches m ON m.id = a.match_id
-               JOIN pool_slots s ON s.pool_id = m.pool_id AND s.slot_label = a.slot_label
+               JOIN match_slots s ON s.match_id = m.id AND s.slot_label = a.slot_label
               WHERE a.type = 'result' AND a.winner_id = ?1 AND s.beatmap_id IS NOT NULL
               GROUP BY s.beatmap_id
               ORDER BY COUNT(*) DESC
@@ -406,7 +416,7 @@ pub fn stats(conn: &Connection, id: i64) -> Result<PlayerStats> {
         "SELECT s.mod, COUNT(*), COALESCE(SUM(a.winner_id = ?1), 0)
            FROM match_actions a
            JOIN matches m ON m.id = a.match_id
-           JOIN pool_slots s ON s.pool_id = m.pool_id AND s.slot_label = a.slot_label
+           JOIN match_slots s ON s.match_id = m.id AND s.slot_label = a.slot_label
           WHERE a.type = 'result' AND a.winner_id IS NOT NULL
             AND (m.player_a = ?1 OR m.player_b = ?1)
           GROUP BY s.mod
@@ -434,7 +444,7 @@ pub fn stats(conn: &Connection, id: i64) -> Result<PlayerStats> {
                     AND mt.winner_id = ?1) AS won
            FROM tournament_players tp
            JOIN tournaments t ON t.id = tp.tournament_id
-          WHERE tp.player_id = ?1
+          WHERE tp.player_id = ?1 AND t.status IN ('running','stopped','finished')
           ORDER BY t.created_at DESC, t.id DESC",
     )?;
     let history = st
@@ -777,7 +787,7 @@ mod tests {
 
     fn tournament(conn: &Connection) -> i64 {
         conn.execute(
-            "INSERT INTO tournaments (name, bracket_size, created_at) VALUES ('Кубок', 4, '2026-01-01')",
+            "INSERT INTO tournaments (name, bracket_size, created_at, status) VALUES ('Кубок', 4, '2026-01-01', 'finished')",
             [],
         )
         .unwrap();

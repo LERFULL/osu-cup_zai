@@ -86,18 +86,15 @@ pub fn retry(app: AppHandle, batch_id: &str) -> Result<ImportBatch> {
 /// заметит флаг на ближайшем шаге и остановится сам.
 pub async fn cancel(app: AppHandle, batch_id: &str) -> Result<ImportBatch> {
     let state = app.state::<Arc<AppState>>();
-    let batch = state
-        .db
-        .with(|conn| store::get(conn, batch_id))?
-        .ok_or_else(|| AppError::Other("Пачка не найдена".into()))?;
-
-    if batch.status == "queued" {
-        state
-            .db
-            .with(|conn| store::set_status(conn, batch_id, "cancelled", "cancelled"))?;
-    } else if batch.status == "running" {
-        // Флаг отмены заметит сам обработчик; событие не шлём — статус
-        // «running» в списке сменится на «cancelled», когда он остановится.
+    let batch = state.db.with_tx(|conn| {
+        let batch = store::get(conn, batch_id)?
+            .ok_or_else(|| AppError::Other("Пачка не найдена".into()))?;
+        if batch.status == "queued" {
+            store::set_status(conn, batch_id, "cancelled", "cancelled")?;
+        }
+        Ok(batch)
+    })?;
+    if batch.status == "running" {
         state.batches.cancel(batch_id).await;
         return Ok(batch);
     }
@@ -154,9 +151,13 @@ async fn runner_loop(app: AppHandle) {
     loop {
         match state.db.with(store::next_queued) {
             Ok(Some(batch)) => {
-                if let Err(e) = run_batch(&app, &batch).await {
-                    fail_batch(&app, &batch.batch_id, e.to_string());
+                let id = &batch.batch_id;
+                state.batches.start(id).await;
+                let result = run_batch(&app, &batch).await;
+                if let Err(e) = result {
+                    fail_batch(&app, id, e.to_string());
                 }
+                state.batches.finish(id).await;
                 changed(&app);
             }
             Ok(None) => {
@@ -232,6 +233,16 @@ impl Progress {
         }
     }
 
+    async fn request<T, F, Fut>(&mut self, request: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let stage = self.inner.stage.clone();
+        retry_offline(request, |online| self.stage(if online { &stage } else { "offline" }),
+                      std::time::Duration::from_secs(2)).await
+    }
+
     fn stage(&mut self, stage: &str) {
         self.inner.stage = stage.into();
         self.flush();
@@ -281,27 +292,44 @@ async fn run_batch(app: &AppHandle, batch: &ImportBatch) -> Result<()> {
     let state = app.state::<Arc<AppState>>().inner().clone();
     let batch_id = batch.batch_id.clone();
 
-    let creds = state.credentials()?;
-    state.batches.start(&batch_id).await;
-    let _ = state
-        .db
-        .with(|conn| store::set_status(conn, &batch_id, "running", "fetching"));
-
+    // Статус мог измениться после next_queued, пока пользователь отменял загрузку.
+    let claimed = state.db.with_tx(|conn| {
+        if store::get(conn, &batch_id)?.is_none_or(|b| b.status != "queued") {
+            return Ok(false);
+        }
+        store::set_status(conn, &batch_id, "running", "fetching")?;
+        Ok(true)
+    })?;
+    if !claimed {
+        return Ok(());
+    }
     let mut p = Progress::new(app.clone(), batch);
-    p.stage("fetching");
+    p.inner.added = 0;
+    p.inner.skipped = 0;
+    p.inner.failed.clear();
+    p.reset("fetching", (batch.beatmapset_ids.len() + batch.beatmap_ids.len()) as i64);
+    tokio::select! {
+        biased;
+        _ = state.batches.wait_cancelled(&batch_id) => {},
+        result = fetch_and_save(&state, batch, &mut p) => return result,
+    }
+    state.db.with(|conn| store::set_status(conn, &batch_id, "cancelled", "cancelled"))?;
+    p.stage("cancelled");
+    Ok(())
+}
 
+async fn fetch_and_save(state: &AppState, batch: &ImportBatch, p: &mut Progress) -> Result<()> {
+    let batch_id = &batch.batch_id;
+    let creds = state.credentials()?;
     let mut fresh: Vec<crate::model::Beatmap> = Vec::new();
 
     // ── наборы: один запрос на набор, отдаёт все сложности сразу
     for set_id in &batch.beatmapset_ids {
-        if state.batches.is_cancelled(&batch_id).await {
-            return abort_cancelled(app, &batch_id, &mut p).await;
-        }
-
-        state.limiter.acquire_reserving(LOBBY_RESERVE).await;
-        match state.osu.beatmapset(&creds, *set_id).await {
+        match p.request(|| async {
+            state.limiter.acquire_reserving(LOBBY_RESERVE).await;
+            state.osu.beatmapset(&creds, *set_id).await
+        }).await {
             Ok(maps) => {
-                p.inner.total += maps.len() as i64 - 1;
                 fresh.extend(maps);
                 p.advance(1, 0, 0);
             }
@@ -311,12 +339,10 @@ async fn run_batch(app: &AppHandle, batch: &ImportBatch) -> Result<()> {
 
     // ── отдельные сложности: пачками по 50
     for chunk in batch.beatmap_ids.chunks(BATCH) {
-        if state.batches.is_cancelled(&batch_id).await {
-            return abort_cancelled(app, &batch_id, &mut p).await;
-        }
-
-        state.limiter.acquire_reserving(LOBBY_RESERVE).await;
-        match state.osu.beatmaps(&creds, chunk).await {
+        match p.request(|| async {
+            state.limiter.acquire_reserving(LOBBY_RESERVE).await;
+            state.osu.beatmaps(&creds, chunk).await
+        }).await {
             Ok(maps) => {
                 // То, что osu! не вернул, — удалённые или закрытые карты.
                 let got: Vec<i64> = maps.iter().map(|m| m.beatmap_id).collect();
@@ -341,10 +367,6 @@ async fn run_batch(app: &AppHandle, batch: &ImportBatch) -> Result<()> {
     let mut attrs: HashMap<i64, crate::model::BeatmapAttributes> = HashMap::new();
 
     for map in &fresh {
-        if state.batches.is_cancelled(&batch_id).await {
-            return abort_cancelled(app, &batch_id, &mut p).await;
-        }
-
         // Атрибуты без модов уже лежат в базе (карта раньше скачивалась) —
         // второй раз за ними в сеть ходить не надо.
         let cached = state
@@ -353,10 +375,11 @@ async fn run_batch(app: &AppHandle, batch: &ImportBatch) -> Result<()> {
             .unwrap_or(false);
 
         if !cached {
-            state.limiter.acquire_reserving(LOBBY_RESERVE).await;
-            // Одна карта без атрибутов — не повод останавливать пачку:
-            // скилсеты всегда можно проставить руками.
-            if let Ok(a) = state.osu.attributes(&creds, map.beatmap_id, 0).await {
+            // Постоянная ошибка атрибутов не мешает сохранить саму карту.
+            if let Ok(a) = p.request(|| async {
+                state.limiter.acquire_reserving(LOBBY_RESERVE).await;
+                state.osu.attributes(&creds, map.beatmap_id, 0).await
+            }).await {
                 attrs.insert(map.beatmap_id, a);
             }
         }
@@ -374,10 +397,6 @@ async fn run_batch(app: &AppHandle, batch: &ImportBatch) -> Result<()> {
     let mut cover_paths: HashMap<i64, String> = HashMap::new();
 
     for set_id in &sets {
-        if state.batches.is_cancelled(&batch_id).await {
-            return abort_cancelled(app, &batch_id, &mut p).await;
-        }
-
         // Файл уже в кеше — качать нечего, но путь в карту прописать надо:
         // после удаления и повторного добавления строка в базе новая, а
         // обложка осталась с прошлого раза.
@@ -391,7 +410,7 @@ async fn run_batch(app: &AppHandle, batch: &ImportBatch) -> Result<()> {
         }
 
         // Обложки лежат на assets.ppy.sh без авторизации и в лимит API не входят.
-        if let Ok(bytes) = state.osu.download_cover(*set_id).await {
+        if let Ok(bytes) = p.request(|| state.osu.download_cover(*set_id)).await {
             if let Ok(path) = state.covers.put(*set_id, &bytes) {
                 let path = path.to_string_lossy().to_string();
                 for m in fresh.iter().filter(|m| m.beatmapset_id == Some(*set_id)) {
@@ -407,13 +426,10 @@ async fn run_batch(app: &AppHandle, batch: &ImportBatch) -> Result<()> {
     p.stage("saving");
 
     let auto_mods = batch.mods.clone();
-    let to_save = fresh.clone();
     let mut added = 0i64;
     let mut skipped = 0i64;
-    let mut failed: Vec<ImportFailure> = Vec::new();
-
     state.db.with_tx(|tx| {
-        for mut map in to_save {
+        for mut map in fresh {
             if let Some(path) = cover_paths.get(&map.beatmap_id) {
                 map.cover_path = Some(path.clone());
             }
@@ -423,54 +439,59 @@ async fn run_batch(app: &AppHandle, batch: &ImportBatch) -> Result<()> {
                     map.mods.push(m.clone());
                 }
             }
-            match crate::db::beatmaps::upsert(tx, &map) {
-                Ok(true) => added += 1,
-                Ok(false) => skipped += 1,
-                Err(e) => failed.push(ImportFailure {
-                    reference: format!("карта {}", map.beatmap_id),
-                    reason: e.to_string(),
-                }),
+            if crate::db::beatmaps::upsert(tx, &map)? {
+                added += 1;
+            } else {
+                skipped += 1;
+            }
+            if let Some(attr) = attrs.get(&map.beatmap_id) {
+                crate::db::beatmaps::put_attributes(tx, attr)?;
+                let guessed = crate::db::beatmaps::auto_skillsets(&map, attr);
+                crate::db::beatmaps::suggest_skillsets(tx, map.beatmap_id, &guessed)?;
             }
         }
-        Ok(())
+        // После сбоя либо сохранена вся пачка вместе со статусом, либо она
+        // возобновится из исходного списка без двойного счёта.
+        store::save_progress(tx, batch_id, "done", p.inner.total, p.inner.total,
+                             added, skipped, &p.inner.failed)?;
+        store::set_status(tx, batch_id, "done", "done")
     })?;
-
-    // Скилсеты и атрибуты, дособранные по дороге.
-    state.db.with_tx(|tx| {
-        for (id, attr) in &attrs {
-            crate::db::beatmaps::put_attributes(tx, attr)?;
-            if let Some(map) = fresh.iter().find(|m| m.beatmap_id == *id) {
-                let guessed = crate::db::beatmaps::auto_skillsets(map, attr);
-                crate::db::beatmaps::suggest_skillsets(tx, *id, &guessed)?;
-            }
-        }
-        Ok(())
-    })?;
-
     p.inner.added = added;
     p.inner.skipped = skipped;
-    if !failed.is_empty() {
-        p.inner.failed.extend(failed);
-    }
-    p.stage("done");
-
-    let _ = state
-        .db
-        .with(|conn| store::set_status(conn, &batch_id, "done", "done"));
-    state.batches.finish(&batch_id).await;
+    p.inner.stage = "done".into();
+    p.inner.done = p.inner.total;
+    emit_progress(&p.app, &p.inner);
     Ok(())
 }
 
-/// Пачка отменилась посреди дела: счётчики остаются как есть, статус —
-/// «отменено». Это конец `run_batch`, дальше очередь возьмёт следующую.
-async fn abort_cancelled(app: &AppHandle, batch_id: &str, p: &mut Progress) -> Result<()> {
-    p.stage("cancelled");
-    let state = app.state::<Arc<AppState>>();
-    let _ = state
-        .db
-        .with(|conn| store::set_status(conn, batch_id, "cancelled", "cancelled"));
-    state.batches.finish(batch_id).await;
-    Ok(())
+/// Сетевое ожидание прерывается внешним select! вместе с лимитером и запросом.
+/// Постоянные ошибки (например, 404) сразу возвращаются вызывающему коду.
+async fn retry_offline<T, F, Fut>(
+    mut request: F, mut online: impl FnMut(bool), mut delay: std::time::Duration,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut waiting = false;
+    loop {
+        match request().await {
+            Err(AppError::Offline) => {
+                if !waiting {
+                    online(false);
+                    waiting = true;
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(30));
+            }
+            result => {
+                if waiting {
+                    online(true);
+                }
+                return result;
+            }
+        }
+    }
 }
 
 /// Событие «список очереди изменился»: фронт перечитывает его целиком.
@@ -495,4 +516,53 @@ pub fn retry_failed_maps(app: AppHandle, failed: Vec<i64>) -> Result<ImportBatch
         vec![],
         "Повтор неудачных".into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use crate::queue::BatchRegistry;
+
+    #[tokio::test]
+    async fn offline_runs_same_request_until_reconnected() {
+        let mut attempts = 0;
+        let mut states = Vec::new();
+        let result = retry_offline(|| {
+            attempts += 1;
+            std::future::ready(if attempts < 3 { Err(AppError::Offline) } else { Ok(42) })
+        }, |state| states.push(state), Duration::ZERO).await;
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 3);
+        assert_eq!(states, [false, true]);
+    }
+
+    #[tokio::test]
+    async fn permanent_failure_does_not_hold_queue() {
+        let result = retry_offline(|| async { Err::<(),_>(AppError::NotFound(7)) },
+            |_| panic!("should not wait"), Duration::ZERO).await;
+        assert!(matches!(result, Err(AppError::NotFound(7))));
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_wait_and_retry_of_same_batch_works() {
+        let registry = BatchRegistry::default();
+        registry.start("batch").await;
+        let cancel = async {
+            tokio::task::yield_now().await;
+            registry.cancel("batch").await;
+        };
+        let work = async {
+            tokio::select! {
+                _ = registry.wait_cancelled("batch") => {},
+                _ = retry_offline(|| async { Err::<(), _>(AppError::Offline) },
+                    |_| {}, Duration::from_secs(30)) => panic!("offline request completed"),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(work, cancel); })
+            .await.expect("cancel should interrupt backoff immediately");
+        registry.finish("batch").await;
+        registry.start("batch").await;
+        assert!(!registry.is_cancelled("batch").await);
+    }
 }

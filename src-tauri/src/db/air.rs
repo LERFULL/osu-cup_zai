@@ -90,12 +90,24 @@ pub fn clear_shows(conn: &Connection, tournament_id: i64) -> Result<()> {
 pub fn set_lobby(conn: &Connection, match_id: i64, room_id: Option<i64>) -> Result<()> {
     if let Some(id) = room_id {
         anyhow::ensure!(id > 0, "номер лобби — это число из адреса матча osu!");
+        // game_id уникален во всей базе. Два опроса одного лобби в разных
+        // матчах присвоили бы каждую игру тому, кто получил ответ первым.
+        let busy: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matches m JOIN tournaments t ON t.id = m.tournament_id
+                WHERE m.lobby_id = ?1 AND m.id <> ?2 AND m.status <> 'finished'
+                  AND t.status IN ('running', 'stopped') AND t.imported = 0)",
+            params![id, match_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(!busy, "Это лобби уже привязано к другому матчу");
     }
     let changed = conn.execute(
-        "UPDATE matches SET lobby_id = ?2 WHERE id = ?1",
+        "UPDATE matches SET lobby_id = ?2 WHERE id = ?1 AND status <> 'finished'
+           AND (?2 IS NULL OR player_a <> player_b)
+           AND tournament_id IN (SELECT id FROM tournaments WHERE status = 'running' AND imported = 0)",
         params![match_id, room_id],
     )?;
-    anyhow::ensure!(changed == 1, "матча {match_id} нет");
+    anyhow::ensure!(changed == 1, "Лобби доступно только для открытого матча запущенного турнира");
     Ok(())
 }
 
@@ -138,22 +150,21 @@ pub struct LobbyScoreSave {
 /// Привязка матча к лобби и его состояние — то, по чему опрос решает,
 /// продолжать ли работу. Живёт здесь, а не в поллере: поллер не должен
 /// знать ни про экраны, ни про то, кто его запустил.
-pub fn binding(conn: &Connection, match_id: i64) -> Result<(Option<i64>, String)> {
-    Ok(conn.query_row(
-        "SELECT lobby_id, status FROM matches WHERE id = ?1",
-        params![match_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
+const ACTIVE: &str = "SELECT m.id, m.lobby_id FROM matches m
+    JOIN tournaments t ON t.id = m.tournament_id
+    WHERE m.lobby_id IS NOT NULL AND m.status <> 'finished'
+      AND t.status = 'running' AND t.imported = 0";
+
+pub fn binding(conn: &Connection, match_id: i64) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn.query_row(&format!("{ACTIVE} AND m.id = ?1"), [match_id], |r| r.get(1)).optional()?)
 }
 
 /// Матчи, которые прямо сейчас идут с привязанным лобби. Нужны на старте
 /// приложения: статистика турнира не должна зависеть от того, открыт ли экран
 /// матча и не забыл ли организатор нажать «привязать» ещё раз.
 pub fn active_lobbies(conn: &Connection) -> Result<Vec<(i64, i64)>> {
-    let mut st = conn.prepare(
-        "SELECT id, lobby_id FROM matches
-          WHERE lobby_id IS NOT NULL AND status <> 'finished'",
-    )?;
+    let mut st = conn.prepare(ACTIVE)?;
     let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let mut out = Vec::new();
     for row in rows {
@@ -188,16 +199,20 @@ pub fn save_lobby_game(
             now_iso(),
         ],
     )?;
-    // Игра уже в базе — её скоры тоже: OR IGNORE выше сделал своё дело.
-    if inserted == 0 {
-        return Ok(());
-    }
-
-    let row_id: i64 = conn.query_row(
-        "SELECT id FROM lobby_games WHERE game_id = ?1",
-        params![game.game_id],
-        |r| r.get(0),
-    )?;
+    // При переподключении могут прийти недостающие результаты. Игры,
+    // записанные за другим матчем, остаются только у него.
+    let row_id = if inserted == 1 {
+        conn.last_insert_rowid()
+    } else {
+        use rusqlite::OptionalExtension;
+        let existing: Option<i64> = conn.query_row(
+            "SELECT id FROM lobby_games WHERE game_id = ?1 AND match_id = ?2",
+            params![game.game_id, match_id],
+            |r| r.get(0),
+        ).optional()?;
+        let Some(id) = existing else { return Ok(()) };
+        id
+    };
 
     let mut st = conn.prepare(
         "INSERT OR IGNORE INTO lobby_scores
@@ -206,6 +221,11 @@ pub fn save_lobby_game(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?;
     for s in &game.scores {
+        // NULL не участвует в UNIQUE(game_id, osu_user_id). Анонимные
+        // результаты без связи с игроком не добавляем повторно.
+        if inserted == 0 && s.osu_user_id.is_none() {
+            continue;
+        }
         st.execute(params![
             row_id,
             s.osu_user_id,

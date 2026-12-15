@@ -135,7 +135,7 @@ pub fn get(conn: &Connection, id: i64) -> Result<Pool> {
 pub struct Context {
     /// Карта → метка раунда соседнего пула серии, где она уже стоит.
     pub in_series: HashMap<i64, String>,
-    /// Мод-тег слота → допустимый диапазон звёзд по шаблону.
+    /// Метка слота → допустимый диапазон звёзд по шаблону.
     pub stars: HashMap<String, (Option<f64>, Option<f64>)>,
     /// Карта → название турнира, в котором она уже была.
     pub played: HashMap<i64, String>,
@@ -168,10 +168,13 @@ pub fn context_for(conn: &Connection, pool: &Pool) -> Result<Context> {
     }
 
     if let Some(template_id) = pool.template_id {
+        let mut offsets = HashMap::new();
         for slot in super::templates::slots_of(conn, template_id)? {
-            out.stars
-                .entry(slot.mod_tag)
-                .or_insert((slot.star_min, slot.star_max));
+            let offset = offsets.entry(slot.mod_tag.clone()).or_insert(0);
+            for _ in 0..slot.count.clamp(1, 32) {
+                out.stars.insert(label_for(&slot.mod_tag, *offset), (slot.star_min, slot.star_max));
+                *offset += 1;
+            }
         }
     }
 
@@ -264,7 +267,7 @@ pub fn fill_warnings(pool: &mut Pool, ctx: &Context) {
                 });
             }
 
-            if let Some((lo, hi)) = ctx.stars.get(&slot.mod_tag) {
+            if let Some((lo, hi)) = ctx.stars.get(&slot.slot_label) {
                 let stars = slot
                     .star_rating_with_mods
                     .unwrap_or(map.difficulty_rating);
@@ -372,6 +375,16 @@ pub fn set_status(conn: &Connection, id: i64, status: &str) -> Result<()> {
     if !matches!(status, "draft" | "ready" | "archived") {
         return Err(AppError::Other(format!("Неизвестный статус пула: {status}")));
     }
+    if status == "ready" {
+        let valid: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 AND COUNT(*) = COUNT(beatmap_id)
+                    AND COUNT(*) = COUNT(DISTINCT slot_label) AND SUM(mod = 'TB') <= 1
+               FROM pool_slots WHERE pool_id = ?1", [id], |r| r.get(0),
+        )?;
+        if !valid {
+            return Err(AppError::Other("Для готового маппула заполни все слоты и проверь тайбрейк".into()));
+        }
+    }
     conn.execute(
         "UPDATE pools SET status = ?2 WHERE id = ?1",
         params![id, status],
@@ -388,6 +401,9 @@ pub fn set_display_fields(conn: &Connection, id: i64, fields: &[String]) -> Resu
 }
 
 pub fn delete(conn: &Connection, id: i64) -> Result<()> {
+    if is_locked(conn, id)? {
+        return Err(AppError::Other("Этот маппул использовался в матче. Перенеси его в архив".into()));
+    }
     super::exclusions::delete_all(conn, super::exclusions::Owner::Pool(id))?;
     conn.execute("DELETE FROM pools WHERE id = ?1", params![id])?;
     Ok(())
@@ -496,6 +512,18 @@ pub fn label_for(mod_tag: &str, index: usize) -> String {
 /// Слоты заменяются целиком — тем же приёмом, что и в шаблоне: перетаскивание
 /// меняет порядок сразу у нескольких.
 pub fn replace_slots(conn: &Connection, pool_id: i64, slots: &[PoolSlot]) -> Result<()> {
+    if is_locked(conn, pool_id)? {
+        return Err(AppError::Other("Сыгранный маппул нужно редактировать в новой версии".into()));
+    }
+    if slots.iter().filter(|s| s.mod_tag == "TB").count() > 1
+        || slots.iter().any(|s| !crate::model::MOD_TAGS.contains(&s.mod_tag.as_str()))
+        || slots.iter().map(|s| &s.slot_label).collect::<HashSet<_>>().len() != slots.len()
+    {
+        return Err(AppError::Other("Проверь моды и метки слотов. В пуле возможен один тайбрейк".into()));
+    }
+    if slots.is_empty() || slots.iter().any(|s| s.beatmap_id.is_none()) {
+        conn.execute("UPDATE pools SET status = 'draft' WHERE id = ?1 AND status = 'ready'", [pool_id])?;
+    }
     conn.execute("DELETE FROM pool_slots WHERE pool_id = ?1", params![pool_id])?;
 
     let mut stmt = conn.prepare(
@@ -522,10 +550,18 @@ pub fn replace_slots(conn: &Connection, pool_id: i64, slots: &[PoolSlot]) -> Res
 }
 
 pub fn set_slot_beatmap(conn: &Connection, slot_id: i64, beatmap_id: Option<i64>) -> Result<()> {
+    let pool_id: i64 = conn.query_row("SELECT pool_id FROM pool_slots WHERE id = ?1",
+        [slot_id], |r| r.get(0))?;
+    if is_locked(conn, pool_id)? {
+        return Err(AppError::Other("Сыгранный маппул нужно редактировать в новой версии".into()));
+    }
     conn.execute(
-        "UPDATE pool_slots SET beatmap_id = ?2 WHERE id = ?1",
+        "UPDATE pool_slots SET beatmap_id = ?2, star_rating_with_mods = NULL WHERE id = ?1",
         params![slot_id, beatmap_id],
     )?;
+    if beatmap_id.is_none() {
+        conn.execute("UPDATE pools SET status = 'draft' WHERE id = ?1 AND status = 'ready'", [pool_id])?;
+    }
     Ok(())
 }
 
@@ -558,7 +594,7 @@ pub fn index_at(slots: &[PoolSlot], position: i64) -> Result<usize> {
 /// правки состава, иначе после удаления слота в номерах останется дырка.
 pub fn relabel(slots: &mut [PoolSlot]) {
     // TB всегда последний — это правило пула, а не оформление.
-    slots.sort_by_key(|s| (s.mod_tag == "TB", s.position));
+    slots.sort_by_key(|s| s.mod_tag == "TB");
 
     let mut counters: HashMap<String, usize> = HashMap::new();
     for (i, slot) in slots.iter_mut().enumerate() {
@@ -669,6 +705,9 @@ pub fn set_slots_sources(
 pub fn reorder(conn: &Connection, pool_id: i64, order: &[i64]) -> Result<()> {
     let slots = slots_of(conn, pool_id)?;
 
+    if order.iter().collect::<HashSet<_>>().len() != order.len() {
+        return Err(AppError::Other("В порядке слотов есть повторы".into()));
+    }
     let mut moved = Vec::with_capacity(slots.len());
     for position in order {
         let index = index_at(&slots, *position)?;
@@ -829,16 +868,27 @@ pub struct PoolImportResult {
 /// отредактирован руками, и «invalid type: null» из serde никому не скажет,
 /// что именно не так.
 pub fn parse_import(json: &str) -> Result<PoolJson> {
-    let file: PoolJson = serde_json::from_str(json)
+    let mut file: PoolJson = serde_json::from_str(json)
         .map_err(|e| AppError::Other(format!("Файл не похож на маппул: {e}")))?;
 
+    normalize_import(&mut file)?;
+    Ok(file)
+}
+
+fn normalize_import(file: &mut PoolJson) -> Result<()> {
     if file.name.trim().is_empty() {
         return Err(AppError::Other(
             "У маппула в файле нет названия — импортировать нечего".into(),
         ));
     }
 
-    for (i, slot) in file.slots.iter().enumerate() {
+    if file.slots.is_empty() {
+        return Err(AppError::Other("В маппуле нет слотов".into()));
+    }
+    let mut counts = HashMap::new();
+    let mut labels = HashSet::new();
+    file.slots.sort_by_key(|s| s.mod_tag == "TB");
+    for (i, slot) in file.slots.iter_mut().enumerate() {
         if !crate::model::MOD_TAGS.contains(&slot.mod_tag.as_str()) {
             let place = if slot.slot_label.is_empty() {
                 format!("№{}", i + 1)
@@ -850,9 +900,25 @@ pub fn parse_import(json: &str) -> Result<PoolJson> {
                 slot.mod_tag
             )));
         }
+        let n = counts.entry(slot.mod_tag.clone()).or_insert(0usize);
+        if slot.mod_tag == "TB" && *n > 0 {
+            return Err(AppError::Other("В пуле может быть только один тайбрейк".into()));
+        }
+        if slot.beatmap_id.is_some_and(|id| id <= 0) {
+            return Err(AppError::Other("Номер карты должен быть положительным".into()));
+        }
+        let label = slot.slot_label.trim();
+        slot.slot_label = if label.is_empty() {
+            label_for(&slot.mod_tag, *n)
+        } else {
+            label.to_string()
+        };
+        *n += 1;
+        if !labels.insert(slot.slot_label.to_uppercase()) {
+            return Err(AppError::Other(format!("Повторяется метка {}", slot.slot_label)));
+        }
     }
-
-    Ok(file)
+    Ok(())
 }
 
 /// Маппул в JSON: { name, status, slots: [{ slotLabel, mod, beatmapId, pinned, fmMods }] }.
@@ -935,7 +1001,9 @@ pub fn existing_beatmap_ids(conn: &Connection, ids: &[i64]) -> Result<HashSet<i6
 /// заполнить руками, и пул не притворяется собранным. Сколько карт пропущено,
 /// импорт сообщает счётчиком.
 pub fn import_pool(conn: &Connection, file: &PoolJson) -> Result<i64> {
-    let known = existing_beatmap_ids(conn, &import_beatmap_ids(file))?;
+    let mut file = file.clone();
+    normalize_import(&mut file)?;
+    let known = existing_beatmap_ids(conn, &import_beatmap_ids(&file))?;
     let id = create(conn, file.name.trim(), None)?;
 
     let mut stmt = conn.prepare(
@@ -946,12 +1014,7 @@ pub fn import_pool(conn: &Connection, file: &PoolJson) -> Result<i64> {
     )?;
 
     for (i, slot) in file.slots.iter().enumerate() {
-        // Пустую метку в файле заполняем по правилу пула — как при добавлении слота.
-        let label = if slot.slot_label.trim().is_empty() {
-            label_for(&slot.mod_tag, i)
-        } else {
-            slot.slot_label.trim().to_string()
-        };
+        let label = &slot.slot_label;
         let beatmap_id = slot.beatmap_id.filter(|id| known.contains(id));
 
         stmt.execute(params![

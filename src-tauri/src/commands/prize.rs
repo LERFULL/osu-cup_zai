@@ -37,9 +37,12 @@ pub async fn set_tournament_prize(
     config: PrizeConfig,
     emergency: bool,
 ) -> Result<PrizeView> {
-    state.db.with(|conn| {
+    state.db.with_tx(|conn| {
         db::set_config(conn, id, &config, emergency)?;
-        Ok(db::view(conn, id, &config)?)
+        match db::state(conn, id)? {
+            Some(current) => Ok(current),
+            None => db::view(conn, id, &config),
+        }
     })
 }
 

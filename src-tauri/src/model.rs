@@ -1033,6 +1033,7 @@ pub struct Tournament {
     pub id: i64,
     pub name: String,
     pub status: String,
+    pub imported: bool,
     /// Фактическое число игроков. Скелет сетки по-прежнему строится на
     /// ближайшую степень двойки, а лишние места срезаются.
     pub bracket_size: i64,
@@ -1156,7 +1157,7 @@ pub struct MatchRow {
 /// Что матчу делать дальше. Считается из списка действий целиком,
 /// поэтому откат — это просто удаление хвоста.
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
 pub enum Phase {
     /// Матч ещё не начат: не выбран маппул или первый банящий.
     #[serde(rename = "notStarted")]
@@ -1179,6 +1180,9 @@ pub struct MatchState {
     #[serde(flatten)]
     pub match_info: Match,
     pub tournament_name: String,
+    pub tournament_status: String,
+    pub imported: bool,
+    pub first_ban_rule: String,
     pub players: Vec<TournamentPlayer>,
     pub rows: Vec<MatchRow>,
     pub actions: Vec<MatchAction>,
@@ -1618,6 +1622,8 @@ pub struct PrizeView {
     pub fund_effective: i64,
     /// Сколько остаётся движку после надстроек.
     pub engine_share: i64,
+    /// Часть матчевых выплат, отложенная на повышающие множители.
+    pub underdog_reserve: i64,
     pub ladder: Vec<PlaceLadder>,
     pub check: LadderCheck,
     /// Справка по надстройкам: «четвёртое может унести до…».

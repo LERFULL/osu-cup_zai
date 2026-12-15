@@ -174,16 +174,55 @@ fn offline() -> AirStatus {
 /// привязку совсем. Турнирная статистика — данные матча, а не кадра, поэтому
 /// её источник больше не зависит от того, идёт ли трансляция.
 #[derive(Default)]
-pub struct LobbySlot(Mutex<Option<lobby::Running>>);
+pub struct LobbySlot(Mutex<std::collections::BTreeMap<i64, lobby::Running>>);
 
 impl LobbySlot {
+    pub async fn snapshot(&self, state: &AppState, match_id: i64) -> Result<Option<lobby::LobbyUpdate>> {
+        let guard = self.0.lock().await;
+        let Some(running) = guard.get(&match_id).filter(|r| r.is_alive()) else {
+            return Ok(None);
+        };
+        let room = state.db.with(|conn| Ok(crate::db::air::binding(conn, match_id)?))?;
+        Ok((room == Some(running.room_id)).then(|| running.snapshot.clone()))
+    }
+
     pub async fn status(&self) -> Option<LobbyStatus> {
         let guard = self.0.lock().await;
-        guard.as_ref().map(|l| LobbyStatus {
+        guard.values().find(|l| l.is_alive()).map(|l| LobbyStatus {
             match_id: l.match_id,
             room_id: l.room_id,
             polling: l.is_alive(),
         })
+    }
+
+    pub async fn polling(&self, match_id: i64) -> bool {
+        self.0.lock().await.get(&match_id).is_some_and(lobby::Running::is_alive)
+    }
+
+    /// После восстановления снимка или возобновления турнира привязки
+    /// могут появиться без вызова команды set_match_lobby.
+    pub async fn sync(&self, app: &AppHandle, state: &Arc<AppState>) -> Result<()> {
+        self.change(app, state, || Ok(()), false).await
+    }
+
+    /// Не даём сетевому ответу вклиниться между сменой базы/привязки
+    /// и заменой задач. При восстановлении базы даже совпавшие ID могут
+    /// обозначать другой матч.
+    pub async fn change<T>(
+        &self,
+        app: &AppHandle,
+        state: &Arc<AppState>,
+        edit: impl FnOnce() -> Result<T>,
+        reset: bool,
+    ) -> Result<T> {
+        let mut guard = self.0.lock().await;
+        let result = edit()?;
+        let active = state.db.with(|conn| Ok(crate::db::air::active_lobbies(conn)?))?;
+        guard.retain(|id, task| !reset && active.contains(&(*id, task.room_id)) && task.is_alive());
+        for (id, room) in active {
+            guard.entry(id).or_insert_with(|| lobby::start(app, Arc::clone(state), id, room));
+        }
+        Ok(result)
     }
 
     /// Поднимает опрос. Повторный вызов с тем же матчем и лобби ничего
@@ -202,15 +241,15 @@ impl LobbySlot {
             ));
         }
         let mut guard = self.0.lock().await;
-        if let Some(running) = &*guard {
-            if running.match_id == match_id && running.room_id == room_id && running.is_alive() {
-                return Ok(());
-            }
+        let bound = state.db.with(|conn| Ok(crate::db::air::binding(conn, match_id)?))?;
+        if bound != Some(room_id) {
+            return Err(AppError::Other("Матч остановлен или лобби изменилось".into()));
         }
-        if let Some(running) = guard.take() {
-            running.stop();
+        guard.retain(|_, task| task.is_alive());
+        if guard.get(&match_id).is_some_and(|l| l.room_id == room_id) {
+            return Ok(());
         }
-        *guard = Some(lobby::start(app, state, match_id, room_id));
+        guard.insert(match_id, lobby::start(app, state, match_id, room_id));
         Ok(())
     }
 
@@ -218,12 +257,33 @@ impl LobbySlot {
     /// матча не должен гасить опрос нового.
     pub async fn stop(&self, match_id: Option<i64>) -> Result<()> {
         let mut guard = self.0.lock().await;
-        if let Some(running) = &*guard {
-            if match_id.is_none() || match_id == Some(running.match_id) {
-                running.stop();
-                *guard = None;
-            }
+        if let Some(id) = match_id {
+            guard.remove(&id);
+        } else {
+            guard.clear();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stopping_one_lobby_keeps_the_other_polling() {
+        let slot = LobbySlot::default();
+        for id in [1, 2] {
+            slot.0.lock().await.insert(id, lobby::Running {
+                match_id: id, room_id: 100 + id,
+                snapshot: lobby::LobbyUpdate::pending(id, 100 + id),
+                task: tokio::spawn(std::future::pending()),
+            });
+        }
+        assert!(slot.polling(1).await && slot.polling(2).await);
+        slot.stop(Some(1)).await.unwrap();
+        assert!(!slot.polling(1).await && slot.polling(2).await);
+        slot.stop(None).await.unwrap();
+        assert!(slot.status().await.is_none());
     }
 }

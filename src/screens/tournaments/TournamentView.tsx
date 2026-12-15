@@ -12,6 +12,8 @@ import type {
 } from '@/lib/types';
 import * as ipc from '@/lib/ipc';
 import { copyImage, renderBracketImage } from '@/lib/exportImage';
+import { matchLetter } from '@/lib/matchKeys';
+import { isTauri } from '@/lib/host';
 import { useAir } from '@/lib/air/store';
 import { Panel } from '@/screens/air/Panel';
 import { Setup } from '@/screens/air/Setup';
@@ -68,6 +70,7 @@ export function TournamentView({ id, onClose }: Props) {
   const airLive = useAir(
     (st) => st.status?.live === true && st.status.tournamentId === id,
   );
+  const airElsewhere = useAir((st) => st.status?.live === true && st.status.tournamentId !== id);
 
   const [editing, setEditing] = useState(false);
   const [emergency, setEmergency] = useState(false);
@@ -80,8 +83,8 @@ export function TournamentView({ id, onClose }: Props) {
    */
   const emergencyEdit = useCallback((value: boolean) => {
     setEmergency(value);
-    void useAir.getState().setEditing(value);
-  }, []);
+    if (airLive) void useAir.getState().setEditing(value);
+  }, [airLive]);
 
   const reload = useCallback(async () => {
     // Сетку читаем и показываем отдельно от остального: если запнётся
@@ -108,12 +111,10 @@ export function TournamentView({ id, onClose }: Props) {
       setPools(pl);
       setSeries(sr);
       setPrize(pr);
-      // Аварийная правка держится только пока турнир идёт.
-      // Аварийная правка держится только пока турнир идёт. Зовём напрямую,
-      // а не через обёртку: чтение турнира не должно зависеть от неё.
       if (!ed.emergencyAvailable) {
         setEmergency(false);
-        void useAir.getState().setEditing(false);
+        const air = useAir.getState();
+        if (air.status?.tournamentId === id && air.frozen) void air.setEditing(false);
       }
     } catch (e) {
       setError(String(e));
@@ -148,6 +149,7 @@ export function TournamentView({ id, onClose }: Props) {
           setError(null);
         } catch (e) {
           setError(String(e));
+          return;
         }
         await reload();
       })();
@@ -157,13 +159,15 @@ export function TournamentView({ id, onClose }: Props) {
 
   // Esc выходит из режима настройки, Ctrl+Z отменяет последнюю правку.
   useEffect(() => {
-    if (!editing || match !== null) return;
+    if (!editing || match !== null || pick !== null) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && pick === null) {
+      if (e.defaultPrevented || document.querySelector('[role="dialog"]')) return;
+      if (e.key === 'Escape') {
+        emergencyEdit(false);
         setEditing(false);
         return;
       }
-      if (e.ctrlKey && e.key.toLowerCase() === 'z') {
+      if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat && matchLetter(e) === 'KeyZ') {
         const el = document.activeElement;
         if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return;
         e.preventDefault();
@@ -172,7 +176,7 @@ export function TournamentView({ id, onClose }: Props) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editing, match, pick, id, run]);
+  }, [editing, match, pick, id, run, emergencyEdit]);
 
   if (match !== null) {
     return (
@@ -367,16 +371,24 @@ export function TournamentView({ id, onClose }: Props) {
             </Button>
           ) : null}
 
-          <Button onClick={() => setAirSetup(true)}>
+          <Button
+            disabled={airElsewhere}
+            title={airElsewhere ? 'Сейчас идёт эфир другого турнира' : undefined}
+            onClick={() => setAirSetup(true)}
+          >
             {airLive ? 'Эфир идёт' : 'Эфир'}
           </Button>
 
-          <Button
+          {t.imported ? <span className={s.sub}>Импорт · только чтение</span> : <Button
             {...(editing ? ({ variant: 'primary' } as const) : {})}
-            onClick={() => setEditing(!editing)}
+            onClick={() => {
+              if (editing) emergencyEdit(false);
+              setPick(null);
+              setEditing(!editing);
+            }}
           >
             {editing ? 'Готово' : 'Настройка'}
-          </Button>
+          </Button>}
         </div>
       </header>
 
@@ -398,7 +410,7 @@ export function TournamentView({ id, onClose }: Props) {
 
       {/* Вне режима настройки предупреждения всё равно видны: узнать о
           нестыковке посреди матча — значит узнать поздно. */}
-      {!editing && t.problems.length > 0 ? (
+      {!editing && !t.imported && t.problems.length > 0 ? (
         <button className={s.problems} type="button" onClick={() => setEditing(true)}>
           Правила и маппул не сходятся: {t.problems[0]?.title} — {t.problems[0]?.notes[0]}
           {t.problems.length > 1
@@ -447,8 +459,8 @@ export function TournamentView({ id, onClose }: Props) {
             outside={players.filter((p) => !inside.has(p.id))}
             pools={pools}
             emergency={emergency}
-            live={live}
-            spectator={prize?.config.addons.spectator != null}
+            status={t.status}
+            spectator={isTauri() && prize?.config.addons.spectator != null}
             bestMatchId={prize?.config.bestMatchId ?? null}
             title={roundOf(picked.id, editor, t)}
             onClose={() => setPick(null)}

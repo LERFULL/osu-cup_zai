@@ -498,12 +498,28 @@ pub struct MatchGameDto {
     /// Пока `None`, карта играется и массив `scores` пуст.
     #[serde(default)]
     pub end_time: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "match_mods")]
     pub mods: Vec<String>,
     #[serde(default)]
     pub beatmap: Option<BeatmapDto>,
     #[serde(default)]
     pub scores: Vec<MatchScoreDto>,
+}
+
+// В старом формате моды — строки, в новом у каждого есть acronym и настройки.
+fn match_mods<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Mod {
+        Name(String),
+        Object { acronym: String },
+    }
+    Ok(Vec::<Mod>::deserialize(input)?
+        .into_iter()
+        .map(|m| match m {
+            Mod::Name(value) | Mod::Object { acronym: value } => value,
+        })
+        .collect())
 }
 
 /// Скор одного игрока на карте лобби. Реплеев здесь не бывает: `has_replay`
@@ -523,10 +539,18 @@ pub struct MatchScoreDto {
     pub passed: Option<bool>,
     #[serde(default)]
     pub rank: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "match_mods")]
     pub mods: Vec<String>,
     #[serde(default)]
     pub statistics: Option<ScoreStatsDto>,
+    #[serde(default, rename = "match")]
+    pub details: Option<MatchScoreDetails>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MatchScoreDetails {
+    #[serde(default)]
+    pub pass: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

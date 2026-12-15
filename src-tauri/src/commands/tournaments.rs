@@ -49,7 +49,7 @@ pub async fn set_tournament_rules(
     first_ban: String,
     no_repeat_pool: bool,
 ) -> Result<Tournament> {
-    state.db.with(|conn| {
+    state.db.with_tx(|conn| {
         db::set_rules(
             conn,
             id,
@@ -63,8 +63,10 @@ pub async fn set_tournament_rules(
 }
 
 #[tauri::command]
-pub async fn delete_tournament(state: State<'_, Arc<AppState>>, id: i64) -> Result<()> {
-    state.db.with(|conn| Ok(db::delete(conn, id)?))
+pub async fn delete_tournament(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, id: i64) -> Result<()> {
+    state.lobby.change(&app, &state, || {
+        state.db.with(|conn| Ok(db::delete(conn, id)?))
+    }, false).await
 }
 
 #[tauri::command]
@@ -226,11 +228,13 @@ pub async fn tournament_editor(state: State<'_, Arc<AppState>>, id: i64) -> Resu
 
 /// Отменяет последнюю правку турнира.
 #[tauri::command]
-pub async fn undo_tournament_edit(state: State<'_, Arc<AppState>>, id: i64) -> Result<Bracket> {
-    state.db.with_tx(|tx| {
-        db::undo_last_edit(tx, id)?;
-        Ok(db::bracket_of(tx, id)?)
-    })
+pub async fn undo_tournament_edit(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, id: i64) -> Result<Bracket> {
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| {
+            db::undo_last_edit(tx, id)?;
+            Ok(db::bracket_of(tx, id)?)
+        })
+    }, false).await
 }
 
 /// Строит сетку и показывает её на утверждение. Состав с этого момента
@@ -264,20 +268,24 @@ pub async fn reopen_tournament(state: State<'_, Arc<AppState>>, id: i64) -> Resu
 
 /// Останавливает идущий турнир, не теряя результатов.
 #[tauri::command]
-pub async fn stop_tournament(state: State<'_, Arc<AppState>>, id: i64) -> Result<Bracket> {
-    state.db.with_tx(|tx| {
-        db::stop(tx, id)?;
-        Ok(db::bracket_of(tx, id)?)
-    })
+pub async fn stop_tournament(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, id: i64) -> Result<Bracket> {
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| {
+            db::stop(tx, id)?;
+            Ok(db::bracket_of(tx, id)?)
+        })
+    }, false).await
 }
 
 /// Возвращает остановленный турнир в игру.
 #[tauri::command]
-pub async fn resume_tournament(state: State<'_, Arc<AppState>>, id: i64) -> Result<Bracket> {
-    state.db.with_tx(|tx| {
-        db::resume(tx, id)?;
-        Ok(db::bracket_of(tx, id)?)
-    })
+pub async fn resume_tournament(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, id: i64) -> Result<Bracket> {
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| {
+            db::resume(tx, id)?;
+            Ok(db::bracket_of(tx, id)?)
+        })
+    }, false).await
 }
 
 #[tauri::command]
@@ -301,9 +309,11 @@ pub async fn tournament_pool_overlaps(
 }
 
 #[tauri::command]
-pub async fn finish_tournament(state: State<'_, Arc<AppState>>, id: i64) -> Result<Tournament> {
-    state.db.with_tx(|tx| {
-        db::finish(tx, id)?;
-        Ok(db::get(tx, id)?)
-    })
+pub async fn finish_tournament(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, id: i64) -> Result<Tournament> {
+    state.lobby.change(&app, &state, || {
+        state.db.with_tx(|tx| {
+            db::finish(tx, id)?;
+            Ok(db::get(tx, id)?)
+        })
+    }, false).await
 }

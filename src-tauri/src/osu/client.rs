@@ -145,7 +145,13 @@ impl OsuClient {
             Some(cursor) => vec![("after", cursor.to_string())],
             None => Vec::new(),
         };
-        self.get_json(creds, &url, &query, Some(room_id)).await
+        match self.get_json(creds, &url, &query, Some(room_id)).await {
+            Err(AppError::NotFound(_)) => Err(AppError::Other(format!("Лобби {room_id} не найдено"))),
+            Err(AppError::Api { status: 403 }) => {
+                Err(AppError::Other(format!("Нет доступа к лобби {room_id}")))
+            }
+            result => result,
+        }
     }
 
     /// Профиль игрока: pp, ранги, точность, аватар. Тянется по одному разу
@@ -162,7 +168,7 @@ impl OsuClient {
         let resp = self.check_status(resp, Some(set_id)).await?;
 
         let bytes = resp.bytes().await.map_err(|e| {
-            if e.is_connect() || e.is_timeout() {
+            if e.is_connect() || e.is_timeout() || e.is_body() {
                 AppError::Offline
             } else {
                 AppError::Other(format!("Обложку скачать не вышло: {e}"))
@@ -181,7 +187,7 @@ impl OsuClient {
         let resp = self.check_status(resp, Some(user_id)).await?;
 
         let bytes = resp.bytes().await.map_err(|e| {
-            if e.is_connect() || e.is_timeout() {
+            if e.is_connect() || e.is_timeout() || e.is_body() {
                 AppError::Offline
             } else {
                 AppError::Other(format!("Аватар скачать не вышло: {e}"))
@@ -254,7 +260,7 @@ where
                 last = AppError::Api { status };
             }
             Err(e) => {
-                return Err(if e.is_connect() || e.is_timeout() {
+                return Err(if e.is_connect() || e.is_timeout() || e.is_body() {
                     AppError::Offline
                 } else {
                     AppError::from(e)
@@ -273,7 +279,7 @@ where
 /// Разбор тела. Испорченный JSON — это ошибка данных, а не повод падать.
 async fn parse_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
     let text = resp.text().await.map_err(|e| {
-        if e.is_connect() || e.is_timeout() {
+        if e.is_connect() || e.is_timeout() || e.is_body() {
             AppError::Offline
         } else {
             AppError::Other(format!("Ответ osu! не дочитался: {e}"))

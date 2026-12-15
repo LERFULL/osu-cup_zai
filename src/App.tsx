@@ -46,20 +46,26 @@ export default function App() {
   useEffect(() => {
     if (!live) return;
     let unlisten: (() => void) | null = null;
+    let disposed = false;
 
     void (async () => {
       // Окна нет при показе вёрстки в браузере — там подтверждать нечего.
       if (!isTauri()) return;
       const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      if (disposed) return;
       const w = getCurrentWindow();
       unlisten = await w.onCloseRequested((e) => {
-        if (!window.confirm('Закрыть приложение? Эфир на этом закончится.')) {
+        if (!disposed && !window.confirm('Закрыть приложение? Эфир на этом закончится.')) {
           e.preventDefault();
         }
       });
+      if (disposed) unlisten();
     })();
 
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [live]);
 
   if (!ready) {
@@ -101,6 +107,9 @@ export default function App() {
         onSelect={(id) => go(id as typeof route)}
         footer={
           <>
+            {import.meta.env.DEV && !isTauri() && (
+              <small>Демо · данные и выплаты для примера</small>
+            )}
             <ImportCard />
             <button className={s.railBtn} onClick={() => go('settings')} type="button">
               <span aria-hidden>⚙</span> Настройки

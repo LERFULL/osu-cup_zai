@@ -381,6 +381,7 @@
    строка тихая и стоит под настройкой, а не над счётом. */
 .lobby {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 0 2px;
@@ -415,6 +416,11 @@
 .lobbyIdle {
   color: var(--txt3);
   border-color: var(--line, #2c3038);
+}
+
+.lobbyError {
+  color: var(--amber, #f5be76);
+  overflow-wrap: anywhere;
 }
 
 .lobbyLink {

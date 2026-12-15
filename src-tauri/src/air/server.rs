@@ -4,12 +4,11 @@
 //! открывает OBS на этой же машине, и больше никто. Ни кода доступа, ни счёта
 //! зрителей поэтому нет — считать некого, закрывать не от кого.
 //!
-//! Откуда берётся сама страница, зависит от того, как запущено приложение:
-//! в сборке она лежит в ресурсах, после `pnpm build` — в `dist`, а в режиме
-//! разработки её отдаёт Vite, и тогда сервер просто пропускает запросы к нему.
-//! Без последнего эфир нельзя было бы посмотреть, не собрав приложение.
+//! В portable-сборке и установщике сервер берёт страницу прямо из EXE.
+//! При разработке отдачей исходников занимается Vite.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,8 +19,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
-use tauri::{AppHandle, Manager};
-use tokio::sync::{broadcast, oneshot};
+use tauri::AppHandle;
+use tokio::sync::{broadcast, watch};
 
 use super::hub::AirHub;
 use super::state::Wire;
@@ -38,8 +37,7 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 /// Откуда брать файлы страницы зрителя.
 #[derive(Clone)]
 enum WebRoot {
-    /// Собранная страница на диске.
-    Dir(Arc<PathBuf>),
+    Embedded(Arc<HashMap<String, axum::body::Bytes>>),
     /// Пропуск на сервер разработки.
     Dev(Arc<reqwest::Client>),
 }
@@ -48,28 +46,29 @@ enum WebRoot {
 struct Ctx {
     hub: Arc<AirHub>,
     root: WebRoot,
+    closed: watch::Receiver<bool>,
 }
 
 /// Поднятый сервер: порт и способ его погасить.
 pub struct Running {
     pub port: u16,
-    stop: Option<oneshot::Sender<()>>,
+    stop: watch::Sender<bool>,
 }
 
 impl Running {
     /// Гасит сервер. Открытые соединения закрываются сами: зритель уже получил
     /// сообщение «эфир окончен» и держит последний кадр.
     pub fn stop(&mut self) {
-        if let Some(tx) = self.stop.take() {
-            let _ = tx.send(());
-        }
+        let _ = self.stop.send(true);
     }
 }
 
 /// Поднимает сервер на свободном порту и возвращает его номер.
 pub async fn start(app: &AppHandle, hub: Arc<AirHub>) -> Result<Running> {
-    let root = resolve_root(app);
+    serve(resolve_root(app)?, hub).await
+}
 
+async fn serve(root: WebRoot, hub: Arc<AirHub>) -> Result<Running> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| AppError::Other(format!("Порт для эфира не занялся: {e}")))?;
@@ -78,7 +77,9 @@ pub async fn start(app: &AppHandle, hub: Arc<AirHub>) -> Result<Running> {
         .map_err(|e| AppError::Other(format!("Порт для эфира не читается: {e}")))?
         .port();
 
+    let (stop, mut closed) = watch::channel(false);
     let ctx = Ctx {
+        closed: closed.clone(),
         hub: hub.clone(),
         root,
     };
@@ -88,21 +89,15 @@ pub async fn start(app: &AppHandle, hub: Arc<AirHub>) -> Result<Running> {
         .fallback(get(page_handler))
         .with_state(ctx);
 
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-
-    // Пинг: сокет, умерший без кадра закрытия, иначе висел бы до таймаута TCP.
-    let ticker = hub.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(PING_EVERY).await;
-            ticker.ping();
-        }
-    });
-
     tokio::spawn(async move {
         let served = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
+                loop {
+                    tokio::select! {
+                        _ = closed.changed() => break,
+                        _ = tokio::time::sleep(PING_EVERY) => hub.ping(),
+                    }
+                }
             })
             .await;
         if let Err(e) = served {
@@ -111,10 +106,7 @@ pub async fn start(app: &AppHandle, hub: Arc<AirHub>) -> Result<Running> {
         }
     });
 
-    Ok(Running {
-        port,
-        stop: Some(stop_tx),
-    })
+    Ok(Running { port, stop })
 }
 
 // ────────────────────────────────────────────────────────────── WebSocket
@@ -123,7 +115,7 @@ async fn ws_handler(State(ctx): State<Ctx>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| serve_viewer(socket, ctx))
 }
 
-async fn serve_viewer(socket: WebSocket, ctx: Ctx) {
+async fn serve_viewer(socket: WebSocket, mut ctx: Ctx) {
     let mut rx = ctx.hub.subscribe();
     let (mut sink, mut stream) = socket.split();
 
@@ -139,6 +131,7 @@ async fn serve_viewer(socket: WebSocket, ctx: Ctx) {
 
     while alive {
         tokio::select! {
+            _ = ctx.closed.changed() => break,
             outgoing = rx.recv() => match outgoing {
                 Ok(text) => {
                     alive = sink.send(Message::Text(text.into())).await.is_ok();
@@ -165,34 +158,21 @@ async fn serve_viewer(socket: WebSocket, ctx: Ctx) {
 
 async fn page_handler(State(ctx): State<Ctx>, uri: Uri) -> Response {
     match &ctx.root {
-        WebRoot::Dir(root) => from_disk(root, uri.path()),
-        WebRoot::Dev(http) => from_dev(http, &uri).await,
-    }
-}
-
-fn from_disk(root: &Path, path: &str) -> Response {
-    // Корень — это страница зрителя, а не список файлов.
-    let rel = if path == "/" { "air.html" } else { path.trim_start_matches('/') };
-
-    // Выход за корень отрезаем по компонентам, а не поиском «..» в строке:
-    // строку легко обойти кодированием, разбор пути — нет.
-    let mut file = root.to_path_buf();
-    for part in Path::new(rel).components() {
-        match part {
-            std::path::Component::Normal(name) => file.push(name),
-            _ => return (StatusCode::NOT_FOUND, "нет такой страницы").into_response(),
+        WebRoot::Embedded(files) => {
+            let path = match uri.path() {
+                "/" => "/air.html",
+                path => path,
+            };
+            match files.get(path) {
+                Some(bytes) => (
+                    [(header::CONTENT_TYPE, mime_of(Path::new(path)))],
+                    bytes.clone(),
+                )
+                    .into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
         }
-    }
-
-    match std::fs::read(&file) {
-        Ok(bytes) => ([(header::CONTENT_TYPE, mime_of(&file))], bytes).into_response(),
-        // Своих маршрутов у страницы нет, но перезагрузка по адресу вида
-        // `/?code=X` должна открывать её же, а не «не найдено».
-        Err(_) if !rel.contains('.') => match std::fs::read(root.join("air.html")) {
-            Ok(bytes) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], bytes).into_response(),
-            Err(_) => (StatusCode::NOT_FOUND, "страница эфира не собрана").into_response(),
-        },
-        Err(_) => (StatusCode::NOT_FOUND, "нет такого файла").into_response(),
+        WebRoot::Dev(http) => from_dev(http, &uri).await,
     }
 }
 
@@ -223,7 +203,11 @@ async fn from_dev(http: &reqwest::Client, uri: &Uri) -> Response {
         .unwrap_or("application/octet-stream")
         .to_string();
     let Ok(body) = resp.bytes().await else {
-        return (StatusCode::BAD_GATEWAY, "ответ сервера разработки не дочитался").into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            "ответ сервера разработки не дочитался",
+        )
+            .into_response();
     };
 
     (status, [(header::CONTENT_TYPE, ct)], body).into_response()
@@ -259,32 +243,148 @@ fn mime_of(path: &Path) -> &'static str {
     }
 }
 
-/// Ищет собранную страницу. Порядок: ресурсы сборки, потом `dist` рядом с
-/// проектом, и только если ничего нет — сервер разработки.
-///
-/// В сборке страница лежит в ресурсах (`bundle.resources` в `tauri.conf.json`)
-/// именно потому, что её отдаёт этот сервер, а не вебвью: то, что Tauri вшил в
-/// бинарник для своего окна, файлами на диске не является.
-fn resolve_root(app: &AppHandle) -> WebRoot {
-    let mut tries: Vec<PathBuf> = Vec::new();
-
-    if let Ok(dir) = app.path().resource_dir() {
-        tries.push(dir.join("air"));
-        tries.push(dir.clone());
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        // Приложение в разработке запускается из `src-tauri`, собранное — нет.
-        tries.push(cwd.join("dist"));
-        if let Some(parent) = cwd.parent() {
-            tries.push(parent.join("dist"));
+/// Не подставляем index.html вместо отсутствующего ресурса. В итераторе
+/// Tauri лежат сжатые байты, поэтому берём из него только имена.
+fn embedded(
+    names: impl Iterator<Item = String>,
+    get: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Result<WebRoot> {
+    let mut files = HashMap::new();
+    for name in names.filter(|s| s == "/air.html" || s.starts_with("/assets/")) {
+        if let Some(bytes) = get(&name) {
+            files.insert(name, axum::body::Bytes::from(bytes));
         }
     }
+    if !files.contains_key("/air.html") {
+        return Err(AppError::Other("В сборке нет страницы зрителя".into()));
+    }
+    Ok(WebRoot::Embedded(Arc::new(files)))
+}
 
-    for dir in tries {
-        if dir.join("air.html").is_file() {
-            return WebRoot::Dir(Arc::new(dir));
+fn resolve_root(app: &AppHandle) -> Result<WebRoot> {
+    resolve_with(|| {
+        let assets = app.asset_resolver();
+        embedded(assets.iter().map(|(key, _)| key.into_owned()), |key| {
+            assets
+                .get(key.to_owned())
+                .map(|asset| asset.bytes().to_vec())
+        })
+    })
+}
+
+// Tauri CLI включает tauri/custom-protocol у зависимости напрямую.
+// Локальная фича custom-protocol при этом может остаться выключенной.
+fn resolve_with(load_assets: impl FnOnce() -> Result<WebRoot>) -> Result<WebRoot> {
+    if tauri::is_dev() {
+        Ok(WebRoot::Dev(Arc::new(reqwest::Client::new())))
+    } else {
+        load_assets()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::air::state::AirState;
+    use tokio_tungstenite::connect_async;
+
+    #[tokio::test]
+    async fn viewer_gets_http_snapshot_updates_and_shutdown() {
+        let root = embedded(
+            ["/air.html", "/index.html", "/assets/air.js"]
+                .into_iter()
+                .map(str::to_owned),
+            |key| Some(key.as_bytes().to_vec()),
+        )
+        .unwrap();
+        let hub = AirHub::new(AirState::initial("Кубок".into(), "2026-01-01".into()));
+        let mut server = serve(root, hub.clone()).await.unwrap();
+        let addr = format!("127.0.0.1:{}", server.port);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for (path, expected, mime) in [
+            ("/?obs=1", "/air.html", "text/html"),
+            ("/assets/air.js", "/assets/air.js", "text/javascript"),
+        ] {
+            let response = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert!(response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with(mime));
+            assert_eq!(response.text().await.unwrap(), expected);
         }
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/index.html"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut ws, _) = connect_async(format!("ws://{addr}/air")).await.unwrap();
+            let snapshot = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+            assert_eq!(value["kind"], "snapshot");
+            assert_eq!(value["state"]["air"]["tournament"], "Кубок");
+            hub.push_patch("idle".into(), serde_json::json!({"score": 2}))
+                .await;
+            assert!(ws
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .contains("patch"));
+            hub.close("Готово").await;
+            assert!(ws
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .contains("closed"));
+            server.stop();
+            assert!(!matches!(
+                ws.next().await,
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))
+            ));
+        })
+        .await
+        .expect("viewer connection did not shut down");
     }
 
-    WebRoot::Dev(Arc::new(reqwest::Client::new()))
+    #[cfg(not(dev))]
+    #[test]
+    fn portable_contains_viewer_and_referenced_assets() {
+        let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let assets = context.assets();
+        let WebRoot::Embedded(files) = resolve_with(|| {
+            embedded(assets.iter().map(|(k, _)| k.into_owned()), |key| {
+                assets.get(&key.into()).map(|v| v.into_owned())
+            })
+        })
+        .unwrap() else {
+            panic!("packaged viewer must work without the Vite dev server")
+        };
+        let html = std::str::from_utf8(&files["/air.html"]).unwrap();
+        assert!(html.contains("id=\"air\""));
+        let mut references = 0;
+        for path in html.split('"').filter(|p| p.starts_with("/assets/")) {
+            assert!(!files[path].is_empty(), "{path}");
+            references += 1;
+        }
+        assert!(references >= 2, "expected JS and CSS in viewer HTML");
+    }
 }

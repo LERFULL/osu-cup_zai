@@ -2221,7 +2221,7 @@ export function installMockIpc(): void {
   w['__OSUCUP_MOCK__'] = true;
 
   w['__TAURI_INTERNALS__'] = {
-    invoke: (cmd: string, args: Args = {}) => {
+    invoke: async (cmd: string, args: Args = {}) => {
       const handler = HANDLERS[cmd];
       if (!handler) return Promise.reject(new Error(`Команда ${cmd} не заглушена`));
       return Promise.resolve(detached(handler(args)));
@@ -2282,7 +2282,7 @@ function seedDemoTournament(): void {
 
     // Фонд в демо — «Локальный смешанный»: деньги-сцены эфира без него
     // не показать, а показывать их надо.
-    call('set_tournament_prize', {
+    call('demo_prize', {
       id: t.id,
       config: {
         fund: 10_000,

@@ -50,8 +50,10 @@ pub async fn export_database(
 /// Заменяет базу файлом с другого компьютера. Содержимое приходит base64:
 /// фронт читает его через FileReader, путей с фронта не бывает.
 #[tauri::command]
-pub async fn import_database(state: State<'_, Arc<AppState>>, data: String) -> Result<()> {
-    Ok(db::import_database(&state.db, &state.db_path, &data)?)
+pub async fn import_database(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, data: String) -> Result<()> {
+    state.lobby.change(&app, &state, || {
+        Ok(db::import_database(&state.db, &state.db_path, &data)?)
+    }, true).await
 }
 
 #[tauri::command]
@@ -67,6 +69,8 @@ pub async fn list_backups(state: State<'_, Arc<AppState>>) -> Result<Vec<String>
 }
 
 #[tauri::command]
-pub async fn restore_backup(state: State<'_, Arc<AppState>>, name: String) -> Result<()> {
-    Ok(db::restore_backup(&state.db, &state.data_dir, &state.db_path, &name)?)
+pub async fn restore_backup(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, name: String) -> Result<()> {
+    state.lobby.change(&app, &state, || {
+        Ok(db::restore_backup(&state.db, &state.data_dir, &state.db_path, &name)?)
+    }, true).await
 }

@@ -53,7 +53,7 @@ impl From<std::io::Error> for AppError {
 
 impl From<reqwest::Error> for AppError {
     fn from(e: reqwest::Error) -> Self {
-        if e.is_connect() || e.is_timeout() {
+        if e.is_connect() || e.is_timeout() || e.is_body() {
             AppError::Offline
         } else if let Some(status) = e.status() {
             AppError::Api {

@@ -162,7 +162,8 @@ export function airHandlers(): Record<string, (a: Args) => unknown> {
     // Опроса лобби в браузере нет: обращаться к osu! отсюда всё равно нельзя.
     air_lobby_start: () => undefined,
     air_lobby_stop: () => undefined,
-    set_match_lobby: () => undefined,
+    lobby_snapshot: () => null,
+    lobby_running: () => false,
     active_lobbies: () => [] as [number, number][],
 
     air_config: (a) => configs.get(num(a, 'tournamentId')) ?? null,

@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react';
-import { Button, Menu, MenuItem, MenuSeparator } from '@/components';
-import { plural } from '@/lib/format';
-import type { EditImpact, Match, Player, Pool, TournamentPlayer } from '@/lib/types';
+import { useState } from 'react';
+import { Menu, MenuItem, MenuSeparator } from '@/components';
+import { MatchCorrection, type Correction } from './MatchCorrection';
+import type { Match, Player, Pool, TournamentPlayer, TournamentStatus } from '@/lib/types';
 import * as ipc from '@/lib/ipc';
-import s from './Editor.module.css';
 
 interface Props {
   m: Match;
@@ -12,8 +11,7 @@ interface Props {
   outside: Player[];
   pools: Pool[];
   emergency: boolean;
-  /** Турнир идёт или сыгран: до старта правится всё и без аварийной правки. */
-  live: boolean;
+  status: TournamentStatus;
   /** Название матча — то же, что подписано на сетке. */
   title: string;
   /** Зрительский банк включён: лучший матч отмечается здесь. */
@@ -22,12 +20,6 @@ interface Props {
   onClose: () => void;
   run: (work: () => Promise<unknown>) => void;
 }
-
-/** Что за операцию подтверждаем. */
-type Ask =
-  | { kind: 'reset' }
-  | { kind: 'walkover'; winner: TournamentPlayer }
-  | { kind: 'score'; winner: TournamentPlayer };
 
 /**
  * Меню правки матча. Состав зависит от состояния матча: у ждущего нечего
@@ -39,38 +31,19 @@ export function MatchEdit({
   outside,
   pools,
   emergency,
-  live,
+  status,
   title,
   spectator,
   bestMatchId,
   onClose,
   run,
 }: Props) {
-  const [ask, setAsk] = useState<Ask | null>(null);
-  const [impact, setImpact] = useState<EditImpact | null>(null);
-  const [scoreA, setScoreA] = useState(String(m.scoreA));
-  const [scoreB, setScoreB] = useState(String(m.scoreB));
-
-  // Последствия считает Rust обходом сетки: список сбрасываемого нельзя
-  // написать руками, его надо спросить.
-  useEffect(() => {
-    if (ask === null || ask.kind === 'score') {
-      setImpact(null);
-      return;
-    }
-    let alive = true;
-    void ipc.matchImpact(m.id).then((got) => {
-      if (alive) setImpact(got);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [ask, m.id]);
-
+  const [ask, setAsk] = useState<Correction | null>(null);
+  const live = status === 'running' || status === 'stopped' || status === 'finished';
   const played = m.status === 'finished';
   const started = m.firstBanBy !== null || m.scoreA + m.scoreB > 0;
-  // До старта турнира править нечего запрещать: сыгранного ещё нет.
-  const allowed = emergency || !live;
+  const allowed = live && emergency && players.length === 2;
+  const canReplace = (!live || emergency) && status !== 'finished';
   // Сколько кандидатов показываем в меню: на каждое место свой список,
   // и вдвое длиннее он в меню уже не читается.
   const seats = outside.slice(0, 4);
@@ -83,145 +56,26 @@ export function MatchEdit({
     </MenuItem>
   );
 
-  if (ask !== null) {
+  if (ask !== null && allowed) {
     return (
-      <div className={s.shade} onMouseDown={() => setAsk(null)}>
-        <div className={s.dialog} onMouseDown={(e) => e.stopPropagation()}>
-          {ask.kind === 'score' ? (
-            <>
-              <div className={s.dialogTitle}>Ручной счёт: {title}</div>
-              <div className={s.impactRow}>
-                Журнал банов и пиков будет заменён, а карты этого матча перестанут считаться
-                по мод-тегам: журнал им больше не соответствует.
-              </div>
-              <div className={s.score}>
-                <label className={s.scoreSide}>
-                  <div className={s.sub}>{name(m.playerA)}</div>
-                  <input
-                    className={s.cell}
-                    type="number"
-                    min={0}
-                    value={scoreA}
-                    onChange={(e) => setScoreA(e.target.value)}
-                  />
-                </label>
-                <label className={s.scoreSide}>
-                  <div className={s.sub}>{name(m.playerB)}</div>
-                  <input
-                    className={s.cell}
-                    type="number"
-                    min={0}
-                    value={scoreB}
-                    onChange={(e) => setScoreB(e.target.value)}
-                  />
-                </label>
-              </div>
-              <div className={s.dialogButtons}>
-                <Button size="sm" onClick={() => setAsk(null)}>
-                  Отмена
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => {
-                    const a = Number(scoreA);
-                    const b = Number(scoreB);
-                    if (!Number.isFinite(a) || !Number.isFinite(b)) return;
-                    setAsk(null);
-                    onClose();
-                    run(() =>
-                      ipc.setMatchManualResult(m.id, ask.winner.playerId, a, b, emergency),
-                    );
-                  }}
-                >
-                  Победил {ask.winner.nickname}
-                </Button>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className={s.dialogTitle}>
-                {ask.kind === 'reset'
-                  ? `Снести результат «${title}»?`
-                  : `Техническая победа в «${title}»: ${ask.winner.nickname}?`}
-              </div>
-
-              <div className={s.impact}>
-                {impact === null ? (
-                  <div className={s.impactRow}>Считаю последствия…</div>
-                ) : (
-                  <>
-                    {impact.matches.length > 0 ? (
-                      <div className={s.impactRow}>
-                        <span className={s.impactMark}>—</span>
-                        сбросятся матчи: {impact.matches.join(' · ')}
-                      </div>
-                    ) : null}
-                    {impact.returns.map((line) => (
-                      <div key={line} className={s.impactRow}>
-                        <span className={s.impactMark}>—</span>
-                        {line}
-                      </div>
-                    ))}
-                    {impact.players.length > 0 ? (
-                      <div className={s.impactRow}>
-                        <span className={s.impactMark}>—</span>
-                        пересчитается статистика: {impact.players.join(', ')}
-                      </div>
-                    ) : null}
-                    {impact.maps > 0 ? (
-                      <div className={s.impactRow}>
-                        <span className={s.impactMark}>—</span>
-                        {impact.maps === 1 ? 'перестанет' : 'перестанут'} учитываться {impact.maps}{' '}
-                        {plural(
-                          impact.maps,
-                          'сыгранная карта',
-                          'сыгранные карты',
-                          'сыгранных карт',
-                        )}
-                      </div>
-                    ) : null}
-                    {impact.reopensTournament ? (
-                      <div className={s.impactRow}>
-                        <span className={s.impactMark}>—</span>
-                        турнир перестанет быть завершённым, места обнулятся
-                      </div>
-                    ) : null}
-                  </>
-                )}
-              </div>
-
-              <div className={s.dialogButtons}>
-                <Button size="sm" onClick={() => setAsk(null)}>
-                  Отмена
-                </Button>
-                <Button
-                  size="sm"
-                  variant="danger"
-                  onClick={() => {
-                    setAsk(null);
-                    onClose();
-                    if (ask.kind === 'reset') {
-                      run(() => ipc.resetMatch(m.id, emergency));
-                    } else {
-                      run(() => ipc.setMatchWalkover(m.id, ask.winner.playerId, emergency));
-                    }
-                  }}
-                >
-                  {ask.kind === 'reset' ? 'Снести' : 'Засчитать'}
-                </Button>
-              </div>
-            </>
-          )}
-        </div>
-      </div>
+      <MatchCorrection
+        m={m}
+        players={players}
+        title={title}
+        ask={ask}
+        cancel={() => setAsk(null)}
+        confirm={(submit) => {
+          onClose();
+          run(submit);
+        }}
+      />
     );
   }
 
   return (
     <Menu open onClose={onClose}>
       {/* Маппул матча правится и без аварийной правки — пока матч не начат. */}
-      {!started ? (
+      {!started && !played && status !== 'finished' ? (
         pools.map((p) => (
           <MenuItem
             key={p.id}
@@ -269,11 +123,7 @@ export function MatchEdit({
               <MenuItem
                 key={`score-${p.playerId}`}
                 note={m.winnerId === p.playerId ? 'изменить счёт' : 'сменить победителя'}
-                onClick={() => {
-                  setScoreA(String(m.scoreA));
-                  setScoreB(String(m.scoreB));
-                  setAsk({ kind: 'score', winner: p });
-                }}
+                onClick={() => setAsk({ kind: 'score', winner: p })}
               >
                 Ручной счёт, победил {p.nickname}
               </MenuItem>
@@ -296,7 +146,7 @@ export function MatchEdit({
         </>
       ) : (
         <>
-          {players.map((p) =>
+          {live && players.length === 2 && players.map((p) =>
             allowed ? (
               <MenuItem
                 key={`wo-${p.playerId}`}
@@ -330,10 +180,10 @@ export function MatchEdit({
           ) : null}
 
           {/* Посадить игрока вручную: только пока в матче не начали играть. */}
-          {allowed && !started ? (
+          {canReplace && !started ? (
             <>
               <MenuSeparator />
-              {(['a', 'b'] as const).flatMap((slot) =>
+              {(['a', 'b'] as const).filter((slot) => (slot === 'a' ? m.playerA : m.playerB) !== null).flatMap((slot) =>
                 seats.map((other) => (
                   <MenuItem
                     key={`seat-${slot}-${other.id}`}

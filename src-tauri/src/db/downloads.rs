@@ -154,21 +154,27 @@ pub fn set_status(conn: &Connection, batch_id: &str, status: &str, stage: &str) 
 /// Повтор пачки: она снова встаёт в очередь с нуля, ошибки стираются.
 /// Готовые карты при повторной загрузке обновятся, а не задвоятся.
 pub fn reset(conn: &Connection, batch_id: &str) -> Result<()> {
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE import_batches
             SET status = 'queued', stage = 'queued', done = 0, added = 0, skipped = 0,
                 failed = '[]', started_at = NULL, finished_at = NULL
-          WHERE batch_id = ?1",
+          WHERE batch_id = ?1 AND status <> 'running' ",
         params![batch_id],
     )?;
+    if changed == 0 {
+        return Err(crate::error::AppError::Other("Пачка уже запущена или удалена".into()));
+    }
     Ok(())
 }
 
 pub fn remove(conn: &Connection, batch_id: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM import_batches WHERE batch_id = ?1",
+    let changed = conn.execute(
+        "DELETE FROM import_batches WHERE batch_id = ?1 AND status <> 'running'",
         params![batch_id],
     )?;
+    if changed == 0 {
+        return Err(crate::error::AppError::Other("Сначала отмени загрузку".into()));
+    }
     Ok(())
 }
 

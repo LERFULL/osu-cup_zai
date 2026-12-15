@@ -1,3 +1,8 @@
+// Без манифеста Common Controls v6 Windows не загружает зависимости WebView2.
+#[cfg(all(test, windows))]
+#[link(name = "resource")]
+extern "C" {}
+
 mod air;
 mod cache;
 mod commands;
@@ -40,17 +45,8 @@ pub fn run() {
             let boot = Arc::clone(&state);
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let bound = boot
-                    .db
-                    .with(|conn| Ok(crate::db::air::active_lobbies(conn)?));
-                let Ok(list) = bound else {
-                    return;
-                };
-                for (match_id, room_id) in list {
-                    let _ = boot
-                        .lobby
-                        .start(&handle, Arc::clone(&boot), match_id, room_id)
-                        .await;
+                if let Err(e) = boot.lobby.sync(&handle, &boot).await {
+                    eprintln!("Не удалось возобновить опрос лобби: {e}");
                 }
             });
 
@@ -250,6 +246,7 @@ pub fn run() {
             // матчи
             commands::matches::match_state,
             commands::matches::set_match_pool,
+            commands::matches::start_match,
             commands::matches::set_match_first_ban,
             commands::matches::ban_slot,
             commands::matches::pick_slot,
@@ -271,6 +268,7 @@ pub fn run() {
             commands::air::set_match_lobby,
             commands::air::active_lobbies,
             commands::air::lobby_running,
+            commands::air::lobby_snapshot,
             commands::air::air_config,
             commands::air::air_set_config,
             commands::air::air_shows,

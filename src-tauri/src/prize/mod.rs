@@ -485,6 +485,15 @@ fn walk(
 
 // ─────────────────────────────────────────────────────────── расчёт
 
+fn max_underdog(input: &Input) -> f64 {
+    if !input.config.addons.underdog {
+        return 1.0;
+    }
+    let seeds = input.players.iter().filter_map(|p| p.seed);
+    let min = seeds.clone().min().unwrap_or(1);
+    underdog_step(seeds.max().unwrap_or(min), min)
+}
+
 /// Весь взгляд на фонд: и для редактора, и для эфира, и для итогов.
 pub fn compute(input: &Input) -> PrizeView {
     let cfg = input.config;
@@ -509,6 +518,12 @@ pub fn compute(input: &Input) -> PrizeView {
     let engine_share = effective - bounty_total - payment_total - rookie_total - spectator_total;
 
     let mut problems: Vec<String> = Vec::new();
+    if !matches!(cfg.engine.kind.as_str(), "places" | "matches" | "maps" | "bounty") {
+        problems.push("неизвестное правило распределения фонда".into());
+    }
+    if matches!(cfg.engine.kind.as_str(), "places" | "bounty") && cfg.engine.shares.contains(&0) {
+        problems.push("у каждого призового места должна быть положительная доля".into());
+    }
     if engine_share < 0 {
         problems.push("надстройки съедают больше фонда, чем в нём есть".into());
     }
@@ -560,9 +575,20 @@ pub fn compute(input: &Input) -> PrizeView {
         None
     };
 
-    // ── цены движка и надстройки
+    // Резервируем максимальную ступень, возможную для этих сидов, до
+    // нормировки цен. Иначе очередная сенсация уменьшала бы уже показанные
+    // выплаты. Ступени кратны половине, поэтому делим в целых рублях.
+    let factor = max_underdog(input);
+    let budget = |amount: i64| amount.max(0) * 2 / (factor * 2.0) as i64;
+    let match_budget = budget(engine_share);
+    let reserve = if cfg.engine.kind == "matches" {
+        engine_share.max(0) - match_budget
+    } else {
+        0
+    } + payment_total - budget(payment_total);
+
     let engine_prices = if cfg.engine.kind == "matches" {
-        price_matches(matches, engine_share, cfg.engine.growth, cfg.engine.lower_discount)
+        price_matches(matches, match_budget, cfg.engine.growth, cfg.engine.lower_discount)
     } else {
         HashMap::new()
     };
@@ -571,15 +597,14 @@ pub fn compute(input: &Input) -> PrizeView {
             amount,
             growth,
             lower_discount,
-        }) => price_matches(matches, *amount, *growth, *lower_discount),
+        }) => price_matches(matches, budget(*amount), *growth, *lower_discount),
         None => HashMap::new(),
     };
 
-    // Движок «за карты»: цена единицы нормируется на ожидаемое число карт.
-    // Нижняя сетка — со скидкой: иначе бегущий через неё заработал бы больше
-    // чемпиона без поражений, и это видно в эфире мгновенно.
-    let map_unit: Option<f64> = if cfg.engine.kind == "maps" {
-        map_unit_of(matches, engine_share, cfg.engine.lower_discount)
+    // Цены фиксируем для самой длинной возможной серии. Иначе матч,
+    // дошедший до тайбрейка, мог превысить фонд и не закрыться.
+    let tariff = if cfg.engine.kind == "maps" {
+        MapTariff::new(matches, engine_share, cfg.engine.lower_discount)
     } else {
         None
     };
@@ -589,7 +614,7 @@ pub fn compute(input: &Input) -> PrizeView {
     let ladder_engine_prices = if cfg.engine.kind == "matches" {
         price_matches(
             input.ladder_matches,
-            engine_share,
+            match_budget,
             cfg.engine.growth,
             cfg.engine.lower_discount,
         )
@@ -601,31 +626,19 @@ pub fn compute(input: &Input) -> PrizeView {
             amount,
             growth,
             lower_discount,
-        }) => price_matches(input.ladder_matches, *amount, *growth, *lower_discount),
+        }) => price_matches(input.ladder_matches, budget(*amount), *growth, *lower_discount),
         None => HashMap::new(),
     };
-    let ladder_map_unit = if cfg.engine.kind == "maps" {
-        map_unit_of(input.ladder_matches, engine_share, cfg.engine.lower_discount)
+    let ladder_tariff = if cfg.engine.kind == "maps" {
+        MapTariff::new(input.ladder_matches, engine_share, cfg.engine.lower_discount)
     } else {
         None
     };
-    let ladder_discount = cfg.engine.lower_discount.clamp(0, 100) as f64 / 100.0;
     let ladder_map_price_of = |m: &ShapeMatch| -> f64 {
-        let unit = ladder_map_unit.unwrap_or(0.0);
-        if m.bracket == "lower" {
-            unit * ladder_discount
-        } else {
-            unit
-        }
+        ladder_tariff.map_or(0.0, |rate| rate.unit(&m.bracket))
     };
-    let map_discount = cfg.engine.lower_discount.clamp(0, 100) as f64 / 100.0;
-    let map_price_of = |m: &ShapeMatch| -> f64 {
-        let unit = map_unit.unwrap_or(0.0);
-        if m.bracket == "lower" {
-            unit * map_discount
-        } else {
-            unit
-        }
+    let map_payment = |m: &ShapeMatch, units: i64| {
+        tariff.map_or(0, |rate| rate.pay(&m.bracket, units))
     };
 
     // ── лестница мест
@@ -687,21 +700,16 @@ pub fn compute(input: &Input) -> PrizeView {
     // по одинарной. Техническая победа карт не считает. Идущий матч платит
     // по одинарной цене обеим сторонам: удвоение победных карт решается
     // итогом матча, и в конце цифра подпрыгивает — это видно и честно.
-    if map_unit.is_some() {
+    if tariff.is_some() {
         for m in matches.iter().filter(|m| !m.walkover) {
-            let per = map_price_of(m);
             for (seed, won) in [(m.seed_a, m.maps_a), (m.seed_b, m.maps_b)] {
                 let Some(seed) = seed else { continue };
                 let Some(p) = players.iter().find(|p| p.seed == Some(seed)) else {
                     continue;
                 };
-                let rate = if m.finished && m.winner_seed == Some(seed) {
-                    2.0
-                } else {
-                    1.0
-                };
+                let rate = if m.finished && m.winner_seed == Some(seed) { 2 } else { 1 };
                 let row = &mut rows[by_id[&p.player_id]];
-                row.maps += floor_money(won as f64 * rate * per);
+                row.maps += map_payment(m, won * rate);
             }
         }
     }
@@ -716,7 +724,7 @@ pub fn compute(input: &Input) -> PrizeView {
 
     // Живые ставки идущих матчей: что на кону и сколько уже взято. Считаем
     // после баунти — головы на сейчас, с учётом переката.
-    let live = live_stakes(input, &engine_prices, &payment_prices, map_price_of, &heads);
+    let live = live_stakes(input, &engine_prices, &payment_prices, map_payment, &heads);
 
     // Итоговые выплаты: места движка, гонка новичков, зрительский банк.
     if input.finished {
@@ -741,44 +749,40 @@ pub fn compute(input: &Input) -> PrizeView {
     }
 
     let paid: i64 = rows.iter().map(|r| r.total).sum();
+    let mut rookie_rows = rookie_rows(input);
+    for r in &mut rookie_rows {
+        r.earned = rows[by_id[&r.player_id]].rookie_prize;
+    }
 
     PrizeView {
         config: cfg.clone(),
         fund_effective: effective,
         engine_share,
+        underdog_reserve: reserve,
         ladder: ladder.clone(),
         check,
         note,
         match_prices: price_table(matches, &engine_prices),
         payment_prices: price_table(matches, &payment_prices),
-        map_price: map_unit.map(|u| MapPrice {
-            win: floor_money(2.0 * u),
-            loss: floor_money(u),
-            unit: u,
+        map_price: tariff.map(|rate| MapPrice {
+            win: rate.pay("upper", 2),
+            loss: rate.pay("upper", 1),
+            unit: rate.unit("upper"),
         }),
-        spread: map_unit.map(|_| {
+        spread: tariff.map(|_| {
             // Минимум — все матчи всухую, максимум — все до решающей карты.
-            let min: f64 = matches
-                .iter()
-                .map(|m| 2.0 * m.target.max(0) as f64 * map_price_of(m))
-                .sum();
-            let max: f64 = matches
-                .iter()
-                .map(|m| {
-                    let t = m.target.max(1) as f64;
-                    (2.0 * t + (t - 1.0)) * map_price_of(m)
-                })
-                .sum();
+            let min: i64 = matches.iter().map(|m| map_payment(m, 2 * m.target)).sum();
+            let max = min + matches.iter().map(|m| map_payment(m, m.target - 1)).sum::<i64>();
             crate::model::MoneySpan {
-                min: floor_money(min),
-                max: floor_money(max),
+                min: min + effective - engine_share - reserve,
+                max: max + effective - engine_share,
             }
         }),
         rows,
         heads,
         last_bounty,
         live,
-        rookie_rows: rookie_rows(input),
+        rookie_rows,
         best_match: input
             .best_match
             .as_ref()
@@ -796,28 +800,34 @@ pub fn compute(input: &Input) -> PrizeView {
 }
 
 
-/// Цена единицы карты движка «за карты» для данного набора матчей.
-fn map_unit_of(matches: &[ShapeMatch], share: i64, lower_discount: i64) -> Option<f64> {
-    if share <= 0 || matches.is_empty() {
-        return None;
+/// Единицы взвешены в сотых долях. Округляем только итог игрока за матч,
+/// чтобы предварительный расчёт и журнал сходились вплоть до рубля.
+#[derive(Clone, Copy)]
+struct MapTariff {
+    share: i64,
+    lower: i64,
+    units: i128,
+}
+
+impl MapTariff {
+    fn new(matches: &[ShapeMatch], share: i64, lower_discount: i64) -> Option<Self> {
+        let mut rate = Self { share, lower: lower_discount.clamp(0, 100), units: 0 };
+        rate.units = matches.iter().map(|m| {
+            (3 * i128::from(m.target.max(1)) - 1) * rate.weight(&m.bracket)
+        }).sum();
+        (share > 0 && rate.units > 0).then_some(rate)
     }
-    let d = lower_discount.clamp(0, 100) as f64 / 100.0;
-    let expected: f64 = matches
-        .iter()
-        .map(|m| {
-            let t = m.target.max(1) as f64;
-            let units = 2.0 * t + (t - 1.0) / 2.0;
-            if m.bracket == "lower" {
-                units * d
-            } else {
-                units
-            }
-        })
-        .sum();
-    if expected > 0.0 {
-        Some(share as f64 / expected)
-    } else {
-        None
+
+    fn weight(self, bracket: &str) -> i128 {
+        if bracket == "lower" { i128::from(self.lower) } else { 100 }
+    }
+
+    fn unit(self, bracket: &str) -> f64 {
+        (i128::from(self.share) * self.weight(bracket)) as f64 / self.units as f64
+    }
+
+    fn pay(self, bracket: &str, count: i64) -> i64 {
+        (i128::from(self.share) * self.weight(bracket) * i128::from(count) / self.units) as i64
     }
 }
 
@@ -917,12 +927,11 @@ fn ladder_view(
     };
     let _ = &place_amounts_engine;
 
-    let underdog = cfg.addons.underdog;
+    let step = max_underdog(input);
     let price = |m: &ShapeMatch| -> EarnSpan {
         let base = engine_prices.get(&m.id).copied().unwrap_or(0)
             + payment_prices.get(&m.id).copied().unwrap_or(0);
         let maps = 2.0 * m.target.max(0) as f64 * map_price_of(m);
-        let step = if underdog { 3.0 } else { 1.0 };
         EarnSpan {
             min: base as f64 + maps,
             mid: base as f64 + maps,
@@ -1199,7 +1208,7 @@ fn live_stakes(
     input: &Input,
     engine_prices: &HashMap<i64, i64>,
     payment_prices: &HashMap<i64, i64>,
-    map_price_of: impl Fn(&ShapeMatch) -> f64,
+    map_payment: impl Fn(&ShapeMatch, i64) -> i64,
     heads: &[BountyHead],
 ) -> Vec<crate::model::LiveStake> {
     let head_of = |seed: Option<i64>| -> i64 {
@@ -1217,7 +1226,6 @@ fn live_stakes(
     for m in input.matches.iter().filter(|m| m.running && !m.walkover) {
         let win_price = engine_prices.get(&m.id).copied().unwrap_or(0)
             + payment_prices.get(&m.id).copied().unwrap_or(0);
-        let maps_price = map_price_of(m);
         let stake = crate::model::LiveStake {
             match_id: m.id,
             seed_a: m.seed_a,
@@ -1225,8 +1233,8 @@ fn live_stakes(
             win_price,
             head_a: head_of(m.seed_a),
             head_b: head_of(m.seed_b),
-            maps_a: floor_money(m.maps_a as f64 * maps_price),
-            maps_b: floor_money(m.maps_b as f64 * maps_price),
+            maps_a: map_payment(m, m.maps_a),
+            maps_b: map_payment(m, m.maps_b),
         };
         if stake.win_price > 0 || stake.head_a > 0 || stake.head_b > 0 || stake.maps_a > 0 || stake.maps_b > 0 {
             out.push(stake);
@@ -1304,27 +1312,27 @@ fn rookie_prizes(input: &Input, rows: &mut [PrizeRow], by_id: &HashMap<i64, usiz
         }
     };
 
-    if input.config.engine.kind == "places" {
-        // Тот же профиль процентов: сколько новичков, столько и призовых мест.
-        let amounts = place_amounts(amount, &input.config.engine.shares);
-        pay(rows, &amounts);
-    } else {
-        // Матчи и карты: доля новичка пропорциональна его игровому заработку.
-        let weights: Vec<f64> = rookies
-            .iter()
-            .map(|r| {
-                by_id
-                    .get(&r.player_id)
-                    .map(|&i| (rows[i].matches + rows[i].maps) as f64)
-                    .unwrap_or(0.0)
-            })
-            .collect();
-        if weights.iter().sum::<f64>() <= 0.0 {
-            return;
+    // Призовое место без получателя не должно забирать часть гонки.
+    // Сохраняем пропорции только среди реально участвующих новичков.
+    let shares = &input.config.engine.shares;
+    let mut weights: Vec<f64> = rookies.iter().enumerate().map(|(i, rookie)| {
+        let row = &rows[by_id[&rookie.player_id]];
+        if row.place.is_none() {
+            return 0.0;
         }
-        let amounts = apportion(amount, &weights);
-        pay(rows, &amounts);
+        match input.config.engine.kind.as_str() {
+            "places" => shares.get(i).copied().unwrap_or_default() as f64,
+            "bounty" => row.bounty as f64,
+            _ => (row.matches + row.maps) as f64,
+        }
+    }).collect();
+    if weights.iter().all(|w| *w == 0.0) {
+        // Новичок мог стать лучшим среди своих и без денежных побед.
+        if let Some(winner) = rookies.iter().position(|r| rows[by_id[&r.player_id]].place.is_some()) {
+            weights[winner] = 1.0;
+        }
     }
+    pay(rows, &apportion(amount, &weights));
 }
 
 /// Зрительский банк: лучший матч, половина каждому из его игроков.
@@ -1822,19 +1830,20 @@ mod tests {
             best_match: None,
         });
 
-        // Новичков двое: 50% и 30% от 2000.
+        // Два новичка делят весь отдельный банк в соотношении 50 к 30.
         let better = v
             .rows
             .iter()
             .find(|r| r.player_id == players[7].player_id)
             .unwrap();
-        assert_eq!(better.rookie_prize, 1_000);
+        assert_eq!(better.rookie_prize, 1_250);
         let worse = v
             .rows
             .iter()
             .find(|r| r.player_id == players[6].player_id)
             .unwrap();
-        assert_eq!(worse.rookie_prize, 600);
+        assert_eq!(worse.rookie_prize, 750);
+        assert_eq!(v.rookie_rows.iter().map(|r| r.earned).sum::<i64>(), 2_000);
     }
 
 

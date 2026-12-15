@@ -245,10 +245,13 @@ fn tournament_maps(conn: &Connection, tournament_ids: &[i64]) -> Result<Vec<i64>
           WHERE s.beatmap_id IS NOT NULL
             AND (s.pool_id IN (SELECT pool_id FROM tournament_pools WHERE tournament_id IN ({holes}))
               OR s.pool_id IN (SELECT pool_id FROM matches
-                                WHERE pool_id IS NOT NULL AND tournament_id IN ({holes})))"
+                                WHERE pool_id IS NOT NULL AND tournament_id IN ({holes})))
+         UNION SELECT s.beatmap_id FROM match_slots s JOIN matches m ON m.id = s.match_id
+          WHERE s.beatmap_id IS NOT NULL AND m.tournament_id IN ({holes})"
     );
 
     let mut args: Vec<i64> = tournament_ids.to_vec();
+    args.extend_from_slice(tournament_ids);
     args.extend_from_slice(tournament_ids);
 
     let mut stmt = conn.prepare(&sql)?;
@@ -284,7 +287,7 @@ fn played_by(conn: &Connection, player_id: i64) -> Result<Vec<i64>> {
         "SELECT DISTINCT s.beatmap_id
            FROM match_actions a
            JOIN matches m ON m.id = a.match_id
-           JOIN pool_slots s ON s.pool_id = m.pool_id AND s.slot_label = a.slot_label
+           JOIN match_slots s ON s.match_id = m.id AND s.slot_label = a.slot_label
           WHERE a.type IN ('pick', 'result')
             AND s.beatmap_id IS NOT NULL
             AND (m.player_a = ?1 OR m.player_b = ?1)",

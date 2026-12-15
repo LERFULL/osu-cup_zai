@@ -15,6 +15,7 @@ import * as ipc from '@/lib/ipc';
 import { roundKey, type MatchState } from '@/lib/types';
 import { isMatchScene, sceneMeta, MATCH_LIST, PAUSE_LIST } from './catalog';
 import * as director from './director';
+import { applySnapshot, gameFor, latestLobby } from './lobby';
 import type { Proposal } from './director';
 import * as build from './payload';
 import type { AirContext } from './payload';
@@ -27,7 +28,6 @@ import {
   type AirLayer,
   type AirStatus,
   type AirTheme,
-  type LobbyGame,
   type LobbyUpdate,
   type SceneId,
   type SceneShow,
@@ -53,16 +53,6 @@ interface Airing {
   layers: AirLayer[];
   /** Куда уйти, когда кадр отыграет. Разрешается в момент перехода. */
   after: director.After;
-}
-
-/** Что известно про лобби идущего матча. */
-interface LobbyState {
-  matchId: number;
-  roomId: number;
-  games: LobbyGame[];
-  currentGameId: number | null;
-  error: string | null;
-  at: string | null;
 }
 
 /**
@@ -130,7 +120,7 @@ interface AirStore {
   /** До какого момента идёт отсчёт. `null` — отсчёта нет. */
   countdownUntil: string | null;
 
-  lobby: LobbyState | null;
+  lobby: LobbyUpdate | null;
 
   // ── настройка
   load: (tournamentId: number) => Promise<void>;
@@ -193,6 +183,11 @@ let unlistenViewers: (() => void) | null = null;
 let unlistenLobby: (() => void) | null = null;
 /** Когда последний раз перечитывали сетку. */
 let bracketAt = 0;
+let lobbyReadAt = 0;
+let ticking = false;
+let subscription = 0;
+let contextRequest = 0;
+let loadRequest = 0;
 
 export const useAir = create<AirStore>((set, get) => ({
   tournamentId: null,
@@ -220,12 +215,18 @@ export const useAir = create<AirStore>((set, get) => ({
   // ────────────────────────────────────────────────────────── настройка
 
   async load(tournamentId) {
+    const request = ++loadRequest;
     try {
       const [raw, shows, status] = await Promise.all([
         ipc.airConfig(tournamentId),
         ipc.airShows(tournamentId),
         ipc.airStatus(),
       ]);
+      if (request !== loadRequest) return;
+      if (status.live && status.tournamentId !== tournamentId) {
+        set({ status });
+        return;
+      }
 
       // Настройки прошлых версий могут не знать новых полей — добираем их
       // значениями по умолчанию, а не падаем на чужой форме. Стили и шаблон
@@ -246,6 +247,9 @@ export const useAir = create<AirStore>((set, get) => ({
         ),
       };
       set({
+        ...(get().tournamentId !== tournamentId ? {
+          ctx: null, watching: null, proposals: [], lobby: null, playlist: null,
+        } : {}),
         tournamentId,
         config: merged,
         shows,
@@ -254,9 +258,9 @@ export const useAir = create<AirStore>((set, get) => ({
       });
 
       await get().refreshContext();
-      if (status.live) attachTimers(get);
+      if (request === loadRequest && status.live && get().status?.live) attachTimers(get);
     } catch (e) {
-      set({ error: String(e) });
+      if (request === loadRequest) set({ error: String(e) });
     }
   },
 
@@ -276,11 +280,14 @@ export const useAir = create<AirStore>((set, get) => ({
 
   async start() {
     const { tournamentId, ctx } = get();
-    if (tournamentId === null) return;
+    if (tournamentId === null || get().status?.live) return;
 
     try {
       const status = await ipc.airStart(tournamentId, ctx?.bracket.name ?? 'Турнир');
-      set({ status, error: null, proposals: [], frozen: false, standby: true });
+      set({
+        status, error: null, proposals: [], watching: null, lobby: null, frozen: false, standby: true,
+        playlist: null, playlistAt: 0, countdownUntil: null, pauseDone: false,
+      });
 
       // Эфир мог запуститься посреди турнира — это нормальный ход: заставка
       // до первого события, счётчики показов при этом не пустые. Заставка не
@@ -300,17 +307,21 @@ export const useAir = create<AirStore>((set, get) => ({
 
   async stop() {
     try {
-      detachTimers();
       // Эфир гаснет, сбор статистики — нет: он принадлежит матчу.
-      set({ status: await ipc.airStop(), airing: null, proposals: [], lobby: null });
+      const status = await ipc.airStop();
+      detachTimers();
+      loadRequest++;
+      set({ status, airing: null, proposals: [], lobby: null, watching: null, standby: false, frozen: false });
     } catch (e) {
       set({ error: String(e) });
     }
   },
 
   async refreshStatus() {
+    const current = get().status;
     try {
-      set({ status: await ipc.airStatus() });
+      const status = await ipc.airStatus();
+      if (get().status === current) set({ status });
     } catch (e) {
       set({ error: String(e) });
     }
@@ -319,14 +330,20 @@ export const useAir = create<AirStore>((set, get) => ({
   // ──────────────────────────────────────────────────────────── вывод
 
   async air(p) {
-    const { tournamentId } = get();
+    const state = get();
+    const { tournamentId } = state;
     try {
-      await ipc.airScene(p.layers, themeOf(get()));
-      set({ airing: { id: p.id, objectKey: p.objectKey, layers: p.layers, after: p.after } });
+      // В очереди сцена может провести дольше собственной длительности.
+      const layers = p.layers.map((l) => director.layer(l.id, l.payload, l.until === null ? 0 : p.seconds));
+      await ipc.airScene(layers, themeOf(get()));
+      if (!sameSession(get(), state)) return;
+      set({ airing: { id: p.id, objectKey: p.objectKey, layers, after: p.after } });
 
       // Показ отмечаем на выводе, а не на подборе: предложение могли пропустить.
       if (tournamentId !== null) {
-        set({ shows: await ipc.airNoteShow(tournamentId, p.id, p.objectKey) });
+        const shows = await ipc.airNoteShow(tournamentId, p.id, p.objectKey);
+        if (!sameSession(get(), state)) return;
+        set({ shows });
       }
       await get().refreshStatus();
     } catch (e) {
@@ -529,31 +546,54 @@ export const useAir = create<AirStore>((set, get) => ({
 
   reset() {
     if (get().status?.live === true) return;
-    set({ tournamentId: null, ctx: null, watching: null, shows: [], playlist: null, error: null });
+    loadRequest++;
+    contextRequest++;
+    detachTimers();
+    set({ tournamentId: null, ctx: null, watching: null, lobby: null, proposals: [], shows: [], playlist: null, error: null });
   },
 
   async tick() {
     const state = get();
-    if (state.status?.live !== true) return;
-
-    await watchMatch(get, set);
-
-    // Плейлист собираем заранее, а не в момент перехода: пульт должен
-    // показывать, что выйдет дальше, ещё до того, как это выйдет.
-    const now = get();
-    if (inPause(now) && !now.standby && now.playlist === null && !now.pauseDone) openPause(get, set);
-
-    await runTimers(get, set);
+    if (ticking || state.status?.live !== true || state.status.tournamentId !== state.tournamentId) return;
+    ticking = true;
+    try {
+      await watchMatch(get, set);
+      const now = get();
+      if (!sameSession(now, state)) return;
+      if (inPause(now) && !now.standby && now.playlist === null && !now.pauseDone) openPause(get, set);
+      await runTimers(get, set);
+    } catch (e) {
+      if (sameSession(get(), state)) set({ error: String(e) });
+    } finally {
+      ticking = false;
+    }
   },
 
   // Хелпер, который нужен и снаружи, и внутри: собирает доменные данные.
   async refreshContext() {
     const id = get().tournamentId;
     if (id === null) return;
+    const request = ++contextRequest;
+    const current = () => request === contextRequest && get().tournamentId === id;
     try {
-      set({ ctx: await loadContext(id), error: null });
+      const ctx = await loadContext(id);
+      if (!current()) return;
+      const inside = new Set(ctx.bracket.players.map((p) => p.playerId));
+      const ids = ctx.players.flatMap((p) => inside.has(p.id) && p.osuUserId !== null ? [p.osuUserId] : []);
+      // Карты, сетку и счёт можно показывать, даже если osu! недоступен.
+      const cached = get().ctx?.profiles;
+      if (cached) ctx.profiles = new Map([...cached].filter(([key]) => ids.includes(key)));
+      set({ ctx, error: null });
+      if (ids.length === 0) return;
+      void ipc.airProfiles(ids).then((results) => {
+        const latest = get().ctx;
+        if (!current() || latest === null) return;
+        const profiles = new Map(latest.profiles);
+        for (const profile of results) profiles.set(profile.osuUserId, profile);
+        set({ ctx: { ...latest, profiles } });
+      }).catch(() => undefined);
     } catch (e) {
-      set({ error: String(e) });
+      if (current()) set({ error: String(e) });
     }
   },
 }));
@@ -616,15 +656,7 @@ async function loadContext(tournamentId: number): Promise<AirContext> {
       .map((m) => ipc.matchState(m.id)),
   );
 
-  // Профили тянутся раз в сутки и только для привязанных игроков.
-  const osuIds = players
-    .filter((p) => inside.includes(p.id) && p.osuUserId !== null)
-    .map((p) => p.osuUserId as number);
-  const profiles = new Map(
-    (osuIds.length === 0 ? [] : await ipc.airProfiles(osuIds)).map((x) => [x.osuUserId, x]),
-  );
-
-  return { bracket, editor, players, pools, stats, profiles, logs, prize };
+  return { bracket, editor, players, pools, stats, profiles: new Map(), logs, prize };
 }
 
 // ────────────────────────────────────────────────────── слежка за матчем
@@ -640,78 +672,60 @@ type Set = (patch: Partial<AirStore>) => void;
  * то есть эфир откатывается тем же путём, что и матч, и назад не анимируется.
  */
 async function watchMatch(get: Get, set: Set) {
+  const session = get();
   await refreshBracket(get, set);
 
   const state = get();
   const ctx = state.ctx;
-  if (ctx === null) return;
+  if (ctx === null || !sameSession(state, session)) return;
 
-  // Остановленный турнир идущих матчей для эфира не имеет: хост отложил игру,
-  // и эфир уходит в паузу вместе с ней.
-  const running =
-    ctx.bracket.status === 'stopped'
-      ? null
-      : (ctx.bracket.matches.find((m) => m.status === 'running') ?? null);
-
-  if (running === null) {
-    // Матчей нет — эфир в паузе. Опрос гасим только для того матча, за которым
-    // следил эфир: чужой матч продолжает собирать статистику.
-    if (state.lobby !== null) {
-      await ipc.airLobbyStop(state.lobby.matchId);
-      set({ lobby: null });
-    }
-    if (state.watching !== null) set({ watching: null });
-    return;
-  }
-
-  let next: MatchState;
-  try {
-    next = await ipc.matchState(running.id);
-  } catch {
-    return;
-  }
-
-  // Лобби появилось или сменилось — поднимаем опрос. Сравниваем и матч,
-  // и номер комнаты: привязка того же лобби к другому матчу должна
-  // перезапустить опрос, а не оставить цифры от старого матча.
-  if (
-    next.lobbyId !== null &&
-    (state.lobby === null ||
-      state.lobby.matchId !== next.id ||
-      state.lobby.roomId !== next.lobbyId)
-  ) {
-    try {
-      // Смена матча или лобби — один вызов: опрос сам заменит прошлый, а экран
-      // матча мог поднять его ещё до старта эфира.
-      await ipc.airLobbyStart(next.id, next.lobbyId);
-      set({
-        lobby: {
-          matchId: next.id,
-          roomId: next.lobbyId,
-          games: [],
-          currentGameId: null,
-          error: null,
-          at: null,
-        },
-      });
-    } catch (e) {
-      set({ error: String(e) });
-    }
-  }
-
-  // Привязку сняли (или матч без лобби сменил привязанный): опрос обязан
-  // остановиться сразу. Иначе он молча тратил бы лимит osu! и продолжал
-  // показывать в эфире цифры лобби, к которому матч уже не привязан.
-  if (next.lobbyId === null && state.lobby !== null) {
-    await ipc.airLobbyStop();
-    set({ lobby: null });
-  }
-
+  // Когда сетка обновилась раньше последнего тика, ещё раз читаем
+  // завершившийся матч, чтобы не пропустить решающую карту.
   const prev = state.watching;
-  set({ watching: next });
+  const last = ctx.bracket.matches.find((m) => m.id === prev?.id);
+  const running = ctx.bracket.status === 'stopped'
+    ? undefined
+    : prev?.status === 'running' && last && last.status !== 'pending'
+      ? last
+      : ctx.bracket.matches.find((m) => m.status === 'running');
+
+  // После сброса матча и остановки турнира старые автоматические кадры
+  // больше не соответствуют сетке. Ручную очередь хоста не трогаем.
+  const stopped = ctx.bracket.status === 'stopped';
+  const proposals = state.proposals.filter(({ source }) => !source || (!stopped &&
+    ctx.bracket.matches.some((m) => m.id === source.matchId && m.status !== 'pending')));
+  if (proposals.length !== state.proposals.length) set({ proposals });
+
+  // Привязки и опросы принадлежат матчам. Пульт меняет только свой снимок.
+  if (!running) {
+    if (prev?.status === 'finished' && last?.status === 'finished' && !stopped) return;
+    if (prev !== null || state.lobby !== null) await leaveMatch(get, set);
+    return;
+  }
+
+  const next = await ipc.matchState(running.id);
+  if (!sameSession(get(), state) || next.tournamentId !== state.tournamentId) return;
+  if (next.status === 'pending' || next.tournamentStatus === 'stopped') {
+    set({ proposals: get().proposals.filter((p) => p.source?.matchId !== next.id) });
+    await leaveMatch(get, set);
+    return;
+  }
+
+  const switching = prev?.id !== next.id || prev.lobbyId !== next.lobbyId;
+  let lobby = latestLobby(next, get().lobby, null);
+  if (next.lobbyId !== null && next.status === 'running' &&
+      (switching || prev?.status === 'finished' || Date.now() - lobbyReadAt >= 15000)) {
+    lobbyReadAt = Date.now();
+    // Пока читаем, подписка уже должна принимать ответы новой комнаты.
+    set({ watching: next, lobby });
+    const snapshot = await ipc.lobbySnapshot(next.id).catch(() => null);
+    if (!sameSession(get(), state)) return;
+    lobby = applySnapshot(next, lobby, get().lobby, snapshot);
+  }
+  set({ watching: next, lobby });
 
   // Матч закрылся — доменные данные изменились целиком.
-  if (prev !== null && prev.status !== 'finished' && next.status === 'finished') {
+  if (prev?.id === next.id && prev.status !== 'finished' && next.status === 'finished') {
     void get().refreshContext();
     // Пауза начинается сейчас, а не когда доиграет старый плейлист: он был
     // собран под другой момент, и отсчёт в его хвосте считал бы не от этого
@@ -719,19 +733,60 @@ async function watchMatch(get: Get, set: Set) {
     set({ playlist: null, playlistAt: 0, pauseDone: false, countdownUntil: null });
   }
 
-  if (prev !== null && sameLog(prev, next)) return;
-
-  const fresh = director.planMatch(ctx, prev, next, currentGame(state.lobby, next), state.config.pace);
+  let before = prev;
+  if (prev?.id === next.id) {
+    const firstChange = prev.actions.findIndex((action, i) => {
+      const other = next.actions[i];
+      return !other || action.n !== other.n || action.type !== other.type || action.slotLabel !== other.slotLabel ||
+        action.actorId !== other.actorId || action.winnerId !== other.winnerId || action.at !== other.at;
+    });
+    if (firstChange < 0 && prev.actions.length === next.actions.length &&
+        prev.status === next.status && prev.firstBanBy === next.firstBanBy &&
+        prev.playerA === next.playerA && prev.playerB === next.playerB &&
+        prev.winnerId === next.winnerId && prev.scoreA === next.scoreA && prev.scoreB === next.scoreB &&
+        prev.bonusA === next.bonusA && prev.bonusB === next.bonusB && prev.poolId === next.poolId) return;
+    const reopened = prev.status === 'finished' && next.status !== 'finished';
+    const replaced = prev.playerA !== next.playerA || prev.playerB !== next.playerB || prev.poolId !== next.poolId;
+    if (reopened) void get().refreshContext();
+    if (firstChange >= 0 || reopened || replaced || prev.winnerId !== next.winnerId && prev.status === 'finished') {
+      const kept = firstChange < 0 ? prev.actions.length : firstChange;
+      before = replaced ? null : {
+        ...prev, actions: prev.actions.slice(0, kept),
+        status: prev.status === 'finished' ? 'running' : prev.status,
+      };
+      set({ proposals: get().proposals.filter(({ source }) =>
+        source?.matchId !== next.id || (!replaced && source.actions <= kept && !source.finished),
+      ) });
+      if (!state.frozen && !state.standby && state.airing && isMatchScene(state.airing.id) &&
+          state.airing.id !== 'matchLive') {
+        const layers = [director.liveLayer(ctx, next)];
+        await ipc.airScene(layers, themeOf(state));
+        if (!sameSession(get(), state)) return;
+        set({ airing: { id: 'matchLive', objectKey: '', layers, after: { kind: 'live' } } });
+      }
+    }
+  }
+  const fresh = director.planMatch(ctx, before, next, gameFor(lobby, next, 'played'), state.config.pace)
+    .filter((p) => state.config.enabled.includes(p.id));
   if (fresh.length === 0) {
     // Ничего нового не показываем, но основа кадра могла устареть: например
     // судья отменил действие. Обновляем её на месте, без перехода.
-    if (state.airing?.id === 'matchLive') {
+    if (!state.frozen && !state.standby && state.airing?.id === 'matchLive') {
       await ipc.airPatch('matchLive', build.matchLive(ctx, next));
     }
     return;
   }
 
-  enqueue(get, set, fresh);
+  const source = { matchId: next.id, actions: next.actions.length, finished: next.status === 'finished' };
+  await enqueue(get, set, fresh.map((p) => ({ ...p, source })));
+}
+
+async function leaveMatch(get: Get, set: Set) {
+  const state = get();
+  set({ watching: null, lobby: null });
+  if (!state.standby && !state.frozen && state.airing && isMatchScene(state.airing.id)) {
+    await place(get, set, 'idle', '', false);
+  }
 }
 
 /**
@@ -752,7 +807,7 @@ async function refreshBracket(get: Get, set: Set) {
       ipc.prizeState(id).catch(() => null),
     ]);
     const had = get().ctx;
-    if (had === null) return;
+    if (had === null || !sameSession(get(), state)) return;
     // Фонд освежается вместе с сеткой: живой счётчик и баунти меняются
     // с каждым результатом карты, а не только по окончании матча.
     set({ ctx: { ...had, bracket, editor, prize: prize ?? had.prize } });
@@ -762,24 +817,10 @@ async function refreshBracket(get: Get, set: Set) {
   }
 }
 
-/** Журнал не изменился — сравнивать состояния дальше незачем. */
-function sameLog(a: MatchState, b: MatchState): boolean {
-  return (
-    a.id === b.id &&
-    a.actions.length === b.actions.length &&
-    a.status === b.status &&
-    a.firstBanBy === b.firstBanBy
-  );
-}
-
-/** Карта, которая играется в лобби прямо сейчас. */
-function currentGame(lobby: LobbyState | null, m: MatchState): LobbyGame | null {
-  if (lobby === null || lobby.matchId !== m.id) return null;
-  // Сначала ищем идущую, потом последнюю закрытую: сцена результата берёт её.
-  const live = lobby.games.find((g) => g.gameId === lobby.currentGameId) ?? null;
-  if (live !== null) return live;
-  const done = lobby.games.filter((g) => g.endTime !== null);
-  return done[done.length - 1] ?? null;
+function sameSession(a: AirStore, b: AirStore): boolean {
+  return a.status?.live === true && b.status?.live === true &&
+    a.status.tournamentId === a.tournamentId && a.status.startedAt === b.status.startedAt &&
+    a.tournamentId === b.tournamentId;
 }
 
 /**
@@ -794,7 +835,7 @@ function currentGame(lobby: LobbyState | null, m: MatchState): LobbyGame | null 
  * отыграет. Прервать идущий кадр может только начало матча: игру ждать
  * нельзя, и сцена паузы доигрывает не больше двух секунд.
  */
-function enqueue(get: Get, set: Set, fresh: Proposal[]) {
+async function enqueue(get: Get, set: Set, fresh: Proposal[]) {
   const state = get();
   const opensMatch = fresh.some((p) => isMatchScene(p.id));
 
@@ -821,7 +862,7 @@ function enqueue(get: Get, set: Set, fresh: Proposal[]) {
   const top = airing?.layers[airing.layers.length - 1] ?? null;
 
   // В эфире сцена с таймером, и она ещё не отыграла: очередь подождёт её
-  // конца — выпускайهم будет runTimers. Исключение — начало игры поверх
+  // конца — следующий кадр выпустит runTimers. Исключение — начало игры поверх
   // сцены паузы: пауза доигрывает две секунды и уходит.
   if (airing !== null && top !== null && top.until !== null && !director.expired(top)) {
     if (isMatchScene(airing.id) || !opensMatch) return;
@@ -829,11 +870,11 @@ function enqueue(get: Get, set: Set, fresh: Proposal[]) {
     const cut = [...airing.layers.slice(0, -1), director.cutShort(top)];
     set({ airing: { ...airing, layers: cut }, playlist: null, playlistAt: 0, hold: false });
     // Слой тот же, поменялся только срок: анимация входа не перезапустится.
-    void ipc.airScene(cut, themeOf(get()));
+    await ipc.airScene(cut, themeOf(get()));
     return;
   }
 
-  void get().next();
+  await get().next();
 }
 
 /** Первым в очереди стоит придержанный пик: он ждёт кнопки. */
@@ -878,6 +919,7 @@ function canRollPause(state: AirStore): boolean {
 /** Кадр отыграл своё — что дальше. */
 async function runTimers(get: Get, set: Set) {
   const state = get();
+  if (state.standby || state.frozen) return;
   const airing = state.airing;
 
   // Кадра ещё нет вовсе — начинаем с плейлиста паузы.
@@ -947,7 +989,7 @@ function resolveAfter(state: AirStore, after: director.After): AirLayer[] | null
   if (ctx === null || m === null) return null;
 
   if (after.kind === 'progress') {
-    const progress = build.mapProgress(ctx, m, currentGame(state.lobby, m));
+    const progress = build.mapProgress(ctx, m, gameFor(state.lobby, m, 'playing'));
     if (progress !== null) return [director.layer('mapProgress', progress)];
   }
   return [director.liveLayer(ctx, m)];
@@ -1261,9 +1303,9 @@ function fromMatch(state: AirStore, id: SceneId, secs: number): Proposal | null 
     case 'pickReveal':
       return wrap(build.pickReveal(ctx, m));
     case 'mapProgress':
-      return wrap(build.mapProgress(ctx, m, currentGame(state.lobby, m)));
+      return wrap(build.mapProgress(ctx, m, gameFor(state.lobby, m, 'playing')));
     case 'mapResult':
-      return wrap(build.mapResult(ctx, m, currentGame(state.lobby, m)));
+      return wrap(build.mapResult(ctx, m, gameFor(state.lobby, m, 'played')));
     case 'matchResult':
       return wrap(build.matchResult(ctx, m));
     default:
@@ -1362,39 +1404,29 @@ function attachTimers(get: Get) {
   detachTimers();
   bracketAt = 0;
 
+  const token = subscription;
   timer = window.setInterval(() => void get().tick(), TICK);
 
-  void ipc.onAirViewers(() => void get().refreshStatus()).then((off) => {
-    unlistenViewers = off;
+  void ipc.onAirViewers(() => {
+    if (token === subscription) void get().refreshStatus();
+  }).then((off) => {
+    if (token === subscription) unlistenViewers = off;
+    else off();
   });
 
-  void ipc
-    .onAirLobby((update: LobbyUpdate) => {
-      const state = get();
-      const had = state.lobby;
-      if (had === null || had.matchId !== update.matchId) return;
-
-      // Карты складываем по id: инкрементальный опрос присылает только то,
-      // что изменилось, а нам нужна вся картина матча.
-      const games = new Map(had.games.map((g) => [g.gameId, g]));
-      for (const game of update.games) games.set(game.gameId, game);
-
-      useAir.setState({
-        lobby: {
-          ...had,
-          games: [...games.values()],
-          currentGameId: update.currentGameId,
-          error: update.error,
-          at: update.at,
-        },
-      });
-    })
-    .then((off) => {
-      unlistenLobby = off;
-    });
+  void ipc.onAirLobby((update) => {
+    const { watching, lobby } = get();
+    if (token !== subscription || watching === null || watching.status !== 'running') return;
+    const next = latestLobby(watching, lobby, update);
+    if (next !== lobby) useAir.setState({ lobby: next });
+  }).then((off) => {
+    if (token === subscription) unlistenLobby = off;
+    else off();
+  });
 }
 
 function detachTimers() {
+  subscription += 1;
   if (timer !== null) {
     window.clearInterval(timer);
     timer = null;

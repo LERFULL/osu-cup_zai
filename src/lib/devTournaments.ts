@@ -31,7 +31,6 @@ import type {
   TournamentEdit,
   PrizeConfig,
   PrizeView,
-  LiveStake,
 } from './types';
 import { checkFeasible } from './feasible';
 import { freeColor } from './colors';
@@ -433,16 +432,18 @@ function promote(m: DevMatch) {
  * закрывает и турнир: как close + finish_if_done в Rust.
  */
 function close(m: DevMatch, winnerId: number, walkover: boolean) {
+  const alreadyPromoted = m.winnerId === winnerId;
   m.status = 'finished';
   m.winnerId = winnerId;
   m.isWalkover = walkover;
   m.finishedAt = new Date().toISOString();
-  promote(m);
+  if (!alreadyPromoted) promote(m);
 
   const t = tournaments.find((x) => x.id === m.tournamentId);
   if (t !== undefined) {
     advanceWalkovers(t);
-    finishIfDone(t);
+    if (t.status === 'finished' && allPlayed(t)) finishTournament(t);
+    else finishIfDone(t);
   }
 }
 
@@ -666,7 +667,8 @@ function writeSeeds(t: Tournament, order: number[]) {
  * Возвращает, идёт ли турнир.
  */
 function structural(t: Tournament, emergency: boolean): boolean {
-  const live = t.status === 'running' || t.status === 'finished';
+  if (t.status === 'finished') throw new Error('Сначала отмени итоги турнира');
+  const live = t.status === 'running' || t.status === 'stopped';
   if (live && !emergency) {
     throw new Error(
       'Турнир уже идёт — включи аварийную правку, чтобы менять состав и сетку',
@@ -750,16 +752,9 @@ function restoreSnapshot(t: Tournament, snap: Snapshot) {
   matches.push(...snap.matches.map(clone));
 }
 
-/**
- * Отпечаток сыгранного: матч и число действий в нём. Время для этого не
- * годится — правку и следующий за ней бан разделяют миллисекунды.
- */
 function playState(t: Tournament): string {
-  return matches
-    .filter((m) => m.tournamentId === t.id && m.actions.length > 0)
-    .sort((x, y) => x.id - y.id)
-    .map((m) => `${m.id}:${m.actions.length}`)
-    .join(',');
+  return JSON.stringify([t.status, t.prize, matches.filter((m) => m.tournamentId === t.id)
+    .sort((x, y) => x.id - y.id)]);
 }
 
 function pushEdit(
@@ -792,42 +787,17 @@ function lastUndoable(t: Tournament): DevEdit | undefined {
     .find((e) => e.undoneBy === null && e.kind !== 'undo');
 }
 
-/** Сколько матчей трогали после правки. */
-function playedSince(t: Tournament, marker: string): number {
-  const parse = (raw: string) =>
-    new Map(
-      raw
-        .split(',')
-        .filter((part) => part !== '')
-        .map((part) => part.split(':') as [string, string]),
-    );
-
-  const was = parse(marker);
-  const now = parse(playState(t));
-  let touched = 0;
-  for (const [id, count] of now) if (was.get(id) !== count) touched += 1;
-  for (const id of was.keys()) if (!now.has(id)) touched += 1;
-  return touched;
-}
-
 function undoBlocked(t: Tournament): string | null {
   const last = lastUndoable(t);
-  if (last === undefined) return 'правок пока нет';
-  const played = playedSince(t, last.play);
-  if (played === 0) return null;
-  return `после этой правки сыграли ${played} ${plural(played, 'матч', 'матча', 'матчей')} — отменяй их сначала`;
+  if (!last) return 'правок пока нет';
+  return last.play === playState(t) ? null : 'После правки изменились матчи или статус турнира';
 }
 
 function undoLastEdit(t: Tournament) {
   const last = lastUndoable(t);
-  if (last === undefined) throw new Error('Отменять нечего: правок нет');
-
-  const played = playedSince(t, last.play);
-  if (played > 0) {
-    throw new Error(
-      `После этой правки сыграли ${played} ${plural(played, 'матч', 'матча', 'матчей')} — отмени их сначала`,
-    );
-  }
+  if (!last) throw new Error('Отменять нечего: правок нет');
+  const reason = undoBlocked(t);
+  if (reason) throw new Error(reason);
 
   const now = snapshotOf(t);
   restoreSnapshot(t, last.before);
@@ -895,6 +865,7 @@ function wipe(m: DevMatch) {
   }
 
   m.actions.length = 0;
+  m.lobbyId = null;
   m.status = 'pending';
   m.winnerId = null;
   m.isWalkover = false;
@@ -944,6 +915,9 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
       bonusA,
       bonusB,
       tournamentName: t.name,
+      tournamentStatus: t.status,
+      imported: t.imported,
+      firstBanRule: t.firstBan,
       players: roster(t).filter((p) => p.playerId === m.playerA || p.playerId === m.playerB),
       rows: rowsOf(m, target, poolRows),
       actions: m.actions,
@@ -971,9 +945,47 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
     });
   };
 
+  function correction(m: DevMatch, a: Args) {
+    const t = findT(m.tournamentId);
+    if (a['emergency'] !== true || !['running', 'stopped', 'finished'].includes(t.status)) {
+      throw new Error('Требуется аварийная правка начатого турнира');
+    }
+    if (m.playerA === null || m.playerB === null || (a['winnerId'] !== undefined &&
+      a['winnerId'] !== m.playerA && a['winnerId'] !== m.playerB)) throw new Error('Проверь участников');
+    const before = snapshotOf(t);
+    if (m.winnerId !== null && m.winnerId !== a['winnerId']) {
+      wipe(m);
+      reopenIfFinished(t);
+    }
+    return before;
+  }
+
+  const playing = (m: DevMatch) => {
+    const t = findT(m.tournamentId);
+    if (t.status !== 'running' || m.status === 'finished') throw new Error('Матч недоступен');
+    if (m.playerA === null || m.playerB === null) throw new Error('Нужны два игрока');
+    return t;
+  };
+
+  const begin = (m: DevMatch, first?: unknown) => {
+    const t = playing(m);
+    if (m.firstBanBy !== null || m.actions.length) throw new Error('Матч уже начали');
+    const sides = roster(t).filter((p) => p.playerId === m.playerA || p.playerId === m.playerB)
+      .sort((a, b) => (a.seed ?? 0) - (b.seed ?? 0));
+    const index = t.firstBan === 'random' ? Math.floor(Math.random() * 2) : Number(t.firstBan === 'lowerSeed');
+    const who = first ?? sides[index]?.playerId;
+    if (typeof who !== 'number' || !sides.some((p) => p.playerId === who)) throw new Error('Неверный игрок');
+    [m.targetScore, m.bansEach] = ruleOf(m);
+    m.firstBanBy = who;
+    m.status = 'running';
+    m.startedAt = new Date().toISOString();
+    return stateOf(m);
+  };
+
   const freeRow = (m: DevMatch, slotLabel: string) => {
     const row = stateOf(m).rows.find((r) => r.slotLabel === slotLabel);
     if (row === undefined) throw new Error(`в маппуле нет строки ${slotLabel}`);
+    if (!row.beatmap) throw new Error('В слоте нет карты');
     if (row.state.kind === 'locked') throw new Error(`${slotLabel} ещё закрыт`);
     if (row.state.kind !== 'free') throw new Error(`${slotLabel} уже разыгран`);
   };
@@ -1277,190 +1289,37 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
   };
 
 
-  // ───────────────────────────────────────────── призовой фонд (упрощённо)
-
-  /** Приблизительный вид фонда: вёрстке важны поля, а не математика —
-   * настоящий расчёт живёт в Rust и покрыт тестами. */
-  const mockPrizeView = (t: Tournament, config: PrizeConfig): PrizeView => {
-    const seats = roster(t);
-    const bountyEngine = config.engine.kind === 'bounty';
-    const bountyTotal = config.addons.bounty?.amounts.reduce((a, b) => a + b, 0) ?? 0;
-    const payments = config.addons.matchPayments?.amount ?? 0;
-    const rookie = config.addons.rookieRace ?? 0;
-    const spectator = config.addons.spectator ?? 0;
-    const effective = config.fund + config.jackpotIn;
-    const engineShare = effective - bountyTotal - payments - rookie - spectator;
-
-    const problems: string[] = [];
-    if (engineShare < 0) problems.push('надстройки съедают больше фонда, чем в нём есть');
-    if (config.engine.kind === 'places') {
-      const shares = config.engine.shares;
-      if (shares.reduce((a, b) => a + b, 0) !== 100) {
-        problems.push('проценты мест должны давать в сумме сто');
-      }
-      if (shares.slice(1).some((v, i) => v >= (shares[i] ?? 0))) {
-        problems.push('проценты мест должны убывать');
-      }
-    }
-    if (bountyEngine) {
-      const shares = config.engine.shares;
-      if (shares.reduce((a, b) => a + b, 0) !== 100) {
-        problems.push('проценты голов должны давать в сумме сто');
-      }
-      if (shares.slice(1).some((v, i) => v >= (shares[i] ?? 0))) {
-        problems.push('проценты голов должны убывать');
-      }
-      if (config.addons.bounty !== null) {
-        problems.push('надстройка «деньги на голове» не нужна: движок охоты уже платит за головы');
-      }
-    }
-
-    const amounts: number[] =
-      config.engine.kind === 'places'
-        ? config.engine.shares.map((share) => Math.floor((engineShare * share) / 100))
-        : [];
-    if (amounts.length > 0) {
-      const left = engineShare - amounts.reduce((a, b) => a + b, 0);
-      amounts[0] = (amounts[0] ?? 0) + left;
-    }
-
-    const ladder = seats.map((_p, i) => ({
-      place: i + 1,
-      guarantee: amounts[i] ?? 0,
-      engineMax: amounts[i] ?? 0,
-      maxTotal: bountyEngine
-        ? engineShare
-        : (amounts[i] ?? 0) + (i > 0 ? bountyTotal : 0),
-      group: i + 1,
-    }));
-
-    const rows = seats.map((p) => ({
-      playerId: p.playerId,
-      nickname: p.nickname,
-      color: p.color,
-      seed: p.seed,
-      rookie: p.isRookie,
-      place: p.placement,
-      places: amounts[(p.placement ?? 1) - 1] ?? 0,
-      matches: 0,
-      maps: 0,
-      bounty: 0,
-      rookiePrize: 0,
-      spectator: 0,
-      total: amounts[(p.placement ?? 1) - 1] ?? 0,
-    }));
-
-    const matchPrices =
-      config.engine.kind === 'matches' && matches.length > 0
-        ? [...new Set(matches.filter((m) => m.tournamentId === t.id).map((m) => `${m.bracket}:${m.round}`))]
-            .sort()
-            .map((key) => {
-              const [bracket, round] = key.split(':');
-              const own = matches.filter(
-                (m) => m.tournamentId === t.id && m.bracket === bracket && m.round === Number(round),
-              );
-              return {
-                key,
-                title:
-                  bracket === 'grand'
-                    ? 'Гранд-финал'
-                    : `Раунд ${round} ${bracket === 'upper' ? 'верхней' : 'нижней'}`,
-                matches: own.length,
-                price: Math.floor(engineShare / Math.max(1, matches.length)),
-              };
-            })
-        : [];
-
-    // Головы считаются до строк: живые ставки ссылаются на них же. У движка
-    // охоты головы — раскладка доли движка по сидам, у надстройки — фиксированные.
-    const headAmounts = bountyEngine
-      ? config.engine.shares.map((share) => Math.floor((engineShare * share) / 100))
-      : (config.addons.bounty?.amounts ?? []);
-    const heads = headAmounts.map((amount, i) => {
-      const seat = seats.find((x) => x.seed === i + 1);
-      return {
-        playerId: seat?.playerId ?? 0,
-        nickname: seat?.nickname ?? '—',
-        seed: i + 1,
-        amount,
-      };
-    });
-
-    // Живые деньги идущих матчей — та же форма, что отдаёт Rust: цена победы,
-    // головы и взятые карты по одинарной цене.
-    const ownMatches = matches.filter((m) => m.tournamentId === t.id);
-    const priceByKey = new Map(matchPrices.map((r) => [r.key, r.price]));
-    const paymentPer =
-      config.addons.matchPayments != null
-        ? Math.floor(payments / Math.max(1, ownMatches.length))
-        : 0;
-    const unit = config.engine.kind === 'maps' ? Math.floor(engineShare / 60) : 0;
-    const live: LiveStake[] = ownMatches
-      .filter((m) => m.status === 'running' && !m.isWalkover)
-      .map((m) => {
-        const seedOf = (pid: number | null) =>
-          seats.find((x) => x.playerId === pid)?.seed ?? null;
-        const headOf = (pid: number | null) =>
-          heads.find((h) => h.playerId === pid)?.amount ?? 0;
-        const [mapsA, mapsB] = score(m);
-        const per = m.bracket === 'lower' ? Math.floor(unit / 2) : unit;
-        return {
-          matchId: m.id,
-          seedA: seedOf(m.playerA),
-          seedB: seedOf(m.playerB),
-          winPrice: (priceByKey.get(`${m.bracket}:${m.round}`) ?? 0) + paymentPer,
-          headA: headOf(m.playerA),
-          headB: headOf(m.playerB),
-          mapsA: mapsA * per,
-          mapsB: mapsB * per,
-        };
-      })
-      .filter(
-        (st) =>
-          st.winPrice > 0 || st.headA > 0 || st.headB > 0 || st.mapsA > 0 || st.mapsB > 0,
-      );
-
-    return {
-      config,
-      fundEffective: effective,
-      engineShare,
-      ladder,
-      check: problems.length > 0
-        ? { ok: false, brokenAt: null, text: problems[0] ?? 'фонд не сходится' }
-        : bountyEngine
-          ? { ok: true, brokenAt: null, text: 'охота за головами: деньги идут за головы, места не сравниваются' }
-          : { ok: true, brokenAt: null, text: 'места убывают по всей лестнице' },
-      note: bountyTotal > 0 && ladder.length > 3
-        ? `4-е место может унести до ${bountyTotal + (amounts[3] ?? 0)} ₽ при гарантированных ${amounts[2] ?? 0} ₽ за 3-е — это работа надстройки, а не ошибка`
-        : null,
-      matchPrices,
-      paymentPrices: [],
-      mapPrice:
-        config.engine.kind === 'maps'
-          ? { win: Math.floor(engineShare / 60) * 2, loss: Math.floor(engineShare / 60), unit: engineShare / 60 }
-          : null,
-      spread: config.engine.kind === 'maps' ? { min: engineShare - 500, max: engineShare + 800 } : null,
-      rows,
-      heads,
-      lastBounty: null,
-      live,
-      rookieRows: seats
-        .filter((p) => p.isRookie)
-        .map((p, i) => ({
-          playerId: p.playerId,
-          nickname: p.nickname,
-          color: p.color,
-          place: i + 1,
-          status: p.placement === null ? 'alive' : 'out',
-          earned: 0,
-        })),
-      bestMatch: null,
-      remainder: effective - rows.reduce((a, r) => a + r.total, 0),
-      jackpotNow: mockJackpot,
-      finished: t.status === 'finished',
-      problems,
-    };
-  };
+  // Фиксированные данные для показа полосы фонда. Единственный калькулятор — Rust.
+  const mockPrizeView = (t: Tournament, config: PrizeConfig): PrizeView => ({
+    config,
+    fundEffective: config.fund,
+    engineShare: 0,
+    underdogReserve: 0,
+    ladder: [],
+    check: { ok: true, brokenAt: null, text: 'Демо — суммы приведены для примера' },
+    note: null,
+    matchPrices: [],
+    paymentPrices: [],
+    mapPrice: null,
+    spread: null,
+    rows: roster(t).map((p) => ({
+      playerId: p.playerId, nickname: p.nickname, color: p.color, seed: p.seed,
+      rookie: p.isRookie, place: p.placement,
+      places: 0, matches: 0, maps: 0, bounty: 0, rookiePrize: 0, spectator: 0, total: 0,
+    })),
+    heads: [],
+    lastBounty: null,
+    live: matches.filter((m) => m.tournamentId === t.id && m.status === 'running').map((m) => ({
+      matchId: m.id, seedA: null, seedB: null, winPrice: 200,
+      headA: 0, headB: 0, mapsA: 0, mapsB: 0,
+    })),
+    rookieRows: [],
+    bestMatch: null,
+    remainder: config.fund,
+    jackpotNow: 0,
+    finished: t.status === 'finished',
+    problems: [],
+  });
 
   // ─────────────────────────────────────────────────────────── история
 
@@ -1527,6 +1386,7 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
         targetScore: { default: 4, rounds: {} },
         bansPerRound: { default: 1, rounds: {} },
         firstBan: 'random',
+        imported: false,
         noRepeatPool: true,
         poolByRound: {},
         grandAdvantage: 0,
@@ -2009,7 +1869,8 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
         status: 'draft',
         bracketSize: 0,
         targetScore: { default: Number(a['targetScore']) || 4, rounds: {} },
-        bansPerRound: { default: Number(a['bansPerRound']) || 1, rounds: {} },
+        bansPerRound: { default: Number(a['bansPerRound'] ?? 1), rounds: {} },
+        imported: false,
         firstBan: 'random',
         noRepeatPool: true,
         poolByRound: {},
@@ -2166,29 +2027,14 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
       return t.prize === null ? null : mockPrizeView(t, t.prize);
     },
 
-    prize_preview: (a) => {
-      const t = findT(a['id']);
-      return mockPrizeView(t, a['config'] as PrizeConfig);
-    },
-
-    set_tournament_prize: (a) => {
-      const t = findT(a['id']);
-      const config = a['config'] as PrizeConfig;
-      t.prize = config.fund > 0 ? config : null;
-      return mockPrizeView(t, config);
+    demo_prize: (a) => {
+      findT(a['id']).prize = a['config'] as PrizeConfig;
     },
 
     set_player_rookie: (a) => {
       const t = findT(a['id']);
       const seat = t.players.find((x) => x.playerId === a['playerId']);
       if (seat) seat.isRookie = a['rookie'] === true;
-      return undefined;
-    },
-
-    set_best_match: (a) => {
-      const t = findT(a['id']);
-      if (t.prize === null) throw new Error('зрительский банк не задан: фонда нет');
-      t.prize.bestMatchId = typeof a['matchId'] === 'number' ? a['matchId'] : null;
       return undefined;
     },
 
@@ -2393,6 +2239,12 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
 
     match_state: (a) => stateOf(findM(a['id'])),
 
+    set_match_lobby: (a) => {
+      const m = findM(a['id']);
+      playing(m);
+      m.lobbyId = typeof a['roomId'] === 'number' ? a['roomId'] : null;
+    },
+
     set_match_pool: (a) => {
       const m = findM(a['id']);
       if (m.actions.length > 0) throw new Error('Матч уже начали — маппул не сменить');
@@ -2403,22 +2255,13 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
       return stateOf(m);
     },
 
-    set_match_first_ban: (a) => {
-      const m = findM(a['id']);
-      if (m.actions.length > 0) throw new Error('Матч уже начали');
-      m.firstBanBy = a['playerId'] as number;
-      m.status = 'running';
-      m.startedAt ??= new Date().toISOString();
+    start_match: (a) => begin(findM(a['id'])),
 
-      // Правило матча запоминаем здесь: с этого момента оно его собственное.
-      const [target, bans] = ruleOf(m);
-      m.targetScore ??= target;
-      m.bansEach ??= bans;
-      return stateOf(m);
-    },
+    set_match_first_ban: (a) => begin(findM(a['id']), a['playerId']),
 
     ban_slot: (a) => {
       const m = findM(a['id']);
+      playing(m);
       const phase = stateOf(m).phase;
       if (phase.kind !== 'ban') throw new Error('Сейчас не фаза банов');
       const slot = String(a['slotLabel']);
@@ -2429,6 +2272,7 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
 
     pick_slot: (a) => {
       const m = findM(a['id']);
+      playing(m);
       const phase = stateOf(m).phase;
       if (phase.kind !== 'pick') throw new Error('Сейчас не фаза пиков');
       const slot = String(a['slotLabel']);
@@ -2439,6 +2283,7 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
 
     record_result: (a) => {
       const m = findM(a['id']);
+      playing(m);
       const phase = stateOf(m).phase;
       if (phase.kind !== 'result') throw new Error('Сейчас нечего засчитывать');
       push(m, 'result', null, phase.slotLabel, a['winnerId'] as number);
@@ -2452,6 +2297,13 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
 
     undo_match_action: (a) => {
       const m = findM(a['id']);
+      if (m.isWalkover || m.isManualEdit || !m.actions.length ||
+          !['running', 'finished'].includes(findT(m.tournamentId).status)) {
+        throw new Error('Отмена этого действия недоступна');
+      }
+      if (m.winnerId !== null && forward(m).some((next) => next.status !== 'pending')) {
+        throw new Error('Для сброса зависимых матчей используй аварийную правку');
+      }
       m.actions.pop();
 
       // Матч мог быть закрыт этим действием — открываем обратно вместе
@@ -2472,7 +2324,7 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
         m.isWalkover = false;
         m.finishedAt = null;
       }
-      m.status = m.actions.length > 0 ? 'running' : 'pending';
+      m.status = 'running';
 
       // Этот матч мог быть последним в сетке — турнир уже подвёл итоги.
       const t = tournaments.find((x) => x.id === m.tournamentId);
@@ -2484,13 +2336,14 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
       const m = findM(a['id']);
       const t = findT(m.tournamentId);
       const winner = a['winnerId'] as number;
-      const live = structural(t, a['emergency'] === true);
-      const before = snapshotOf(t);
+      const before = correction(m, a);
 
       m.actions.length = 0;
+      m.lobbyId = null;
+      m.isManualEdit = false;
       close(m, winner, true);
       const nick = t.players.find((p) => p.playerId === winner)?.nickname ?? 'игрок';
-      pushEdit(t, 'matchWalkover', live, `техпобеда в «${titleOf(m)}»: ${nick}`, before);
+      pushEdit(t, 'matchWalkover', true, `техпобеда в «${titleOf(m)}»: ${nick}`, before);
       return stateOf(m);
     },
 
@@ -2500,19 +2353,22 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
       const winner = a['winnerId'] as number;
       const scoreA = Number(a['scoreA']);
       const scoreB = Number(a['scoreB']);
-      if (scoreA < 0 || scoreB < 0) throw new Error('Счёт не может быть отрицательным');
+      const [target] = ruleOf(m);
+      const [ba, bb] = bonus(m);
+      if (![scoreA, scoreB].every(Number.isInteger) || scoreA < ba || scoreB < bb ||
+          Math.max(scoreA, scoreB) !== target || scoreA === scoreB ||
+          winner !== (scoreA > scoreB ? m.playerA : m.playerB)) throw new Error('Проверь итоговый счёт');
 
-      const live = structural(t, a['emergency'] === true);
-      const before = snapshotOf(t);
+      const before = correction(m, a);
 
       // Ручной счёт заменяет журнал: держать половину истории хуже, чем никакой.
       m.actions.length = 0;
-      for (let i = 0; i < scoreA; i++) push(m, 'result', null, '—', m.playerA);
-      for (let i = 0; i < scoreB; i++) push(m, 'result', null, '—', m.playerB);
+      for (let i = 0; i < scoreA - ba; i++) push(m, 'result', null, '—', m.playerA);
+      for (let i = 0; i < scoreB - bb; i++) push(m, 'result', null, '—', m.playerB);
 
       m.isManualEdit = true;
       close(m, winner, false);
-      pushEdit(t, 'matchResult', live, `ручной счёт в «${titleOf(m)}»: ${scoreA}:${scoreB}`, before);
+      pushEdit(t, 'matchResult', true, `ручной счёт в «${titleOf(m)}»: ${scoreA}:${scoreB}`, before);
       return stateOf(m);
     },
 
@@ -2557,15 +2413,14 @@ export function tournamentHandlers(pools: PoolAccess): Record<string, (a: Args) 
     reset_match: (a) => {
       const m = findM(a['id']);
       const t = findT(m.tournamentId);
-      const live = structural(t, a['emergency'] === true);
-      const before = snapshotOf(t);
+      const before = correction(m, a);
 
       wipe(m);
       // Проход без игры мог быть настоящим: если соперника нет, матч закроется
       // снова сам.
       advanceWalkovers(t);
       reopenIfFinished(t);
-      pushEdit(t, 'matchReset', live, `снесён результат «${titleOf(m)}»`, before);
+      pushEdit(t, 'matchReset', true, `снесён результат «${titleOf(m)}»`, before);
       return stateOf(m);
     },
 

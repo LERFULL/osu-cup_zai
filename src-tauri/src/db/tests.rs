@@ -3410,7 +3410,9 @@ fn database_backup_restore_and_import_replace_the_live_file() {
     assert!(history::import_database(&db, &path, "%%%not-base64").is_err());
 
     let names = history::list_backups(&dir).unwrap();
-    assert_eq!(names, vec![name]);
+    assert_eq!(names.len(), 3, "копии до восстановления и до импорта");
+    assert!(names.contains(&name));
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3509,3 +3511,5 @@ fn prize_state_reads_scores_from_the_action_log() {
         best.label
     );
 }
+
+mod regression;

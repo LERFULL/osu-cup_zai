@@ -5,6 +5,8 @@ import s from './ImportCard.module.css';
 /** Что происходит с загрузкой прямо сейчас. */
 function stageName(stage: ImportProgress['stage']): string {
   switch (stage) {
+    case 'offline':
+      return 'Жду соединения с osu!';
     case 'fetching':
       return 'Тяну с osu!';
     case 'saving':

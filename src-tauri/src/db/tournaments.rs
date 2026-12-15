@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
-use super::bracket;
+use super::{bracket, lifecycle};
 use crate::model::{
     round_key, Bracket, ByRound, EditorBye, EditorCheck, EditorRound, EditorState, Match,
     RuleProblem, Standing, Tournament, TournamentEdit, TournamentPlayer,
@@ -105,6 +105,7 @@ fn row_to_tournament(row: &rusqlite::Row) -> rusqlite::Result<Tournament> {
         id: row.get("id")?,
         name: row.get("name")?,
         status: row.get("status")?,
+        imported: row.get("imported")?,
         bracket_size: row.get("bracket_size")?,
         target_score: by_round(&row.get::<_, String>("target_score")?, 4),
         bans_per_round: by_round(&row.get::<_, String>("bans_per_round")?, 1),
@@ -123,7 +124,7 @@ fn row_to_tournament(row: &rusqlite::Row) -> rusqlite::Result<Tournament> {
 
 const COLS: &str = "id, name, status, bracket_size, target_score, bans_per_round, \
                     first_ban, no_repeat_pool, pool_by_round, grand_advantage, \
-                    bye_seeds, created_at, finished_at, prize";
+                    bye_seeds, created_at, finished_at, prize, imported";
 
 pub fn list(conn: &Connection) -> Result<Vec<Tournament>> {
     let sql = format!("SELECT {COLS} FROM tournaments ORDER BY created_at DESC, id DESC");
@@ -177,6 +178,7 @@ pub fn pools_of(conn: &Connection, tournament_id: i64) -> Result<Vec<i64>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 pub fn create(conn: &Connection, name: &str, target: i64, bans: i64) -> Result<i64> {
+    lifecycle::rules(&ByRound::new(target), &ByRound::new(bans), 0, "random")?;
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "у турнира должно быть название");
 
@@ -193,6 +195,7 @@ pub fn create(conn: &Connection, name: &str, target: i64, bans: i64) -> Result<i
 }
 
 pub fn rename(conn: &Connection, id: i64, name: &str) -> Result<()> {
+    ensure_local(conn, id)?;
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "у турнира должно быть название");
     conn.execute(
@@ -212,18 +215,9 @@ pub fn set_rules(
     first_ban: &str,
     no_repeat_pool: bool,
 ) -> Result<()> {
-    anyhow::ensure!(
-        target.default >= 1 && target.default <= 16,
-        "до скольких побед — от одной до шестнадцати"
-    );
-    anyhow::ensure!(
-        bans.default >= 0 && bans.default <= 8,
-        "банов на игрока — от нуля до восьми"
-    );
-    anyhow::ensure!(
-        matches!(first_ban, "random" | "higherSeed" | "lowerSeed"),
-        "непонятно, кто банит первым"
-    );
+    lifecycle::editable(conn, id)?;
+    let t = get(conn, id)?;
+    lifecycle::rules(target, bans, t.grand_advantage, first_ban)?;
 
     let before = snapshot(conn, id)?;
     conn.execute(
@@ -251,6 +245,7 @@ pub fn set_round_rule(
     bans: Option<i64>,
 ) -> Result<()> {
     let t = get(conn, id)?;
+    lifecycle::editable(conn, id)?;
     let mut target_rule = t.target_score;
     let mut bans_rule = t.bans_per_round;
 
@@ -259,15 +254,6 @@ pub fn set_round_rule(
             (1..=16).contains(&value),
             "до скольких побед — от одной до шестнадцати"
         );
-        // Преимущество сетки не должно выигрывать матч до первой карты.
-        if key.starts_with("grand") {
-            anyhow::ensure!(
-                value > t.grand_advantage,
-                "при преимуществе {} играть до {} побед нельзя: матч выигран до первой карты",
-                t.grand_advantage,
-                value
-            );
-        }
         target_rule.rounds.insert(key.to_string(), value);
     } else {
         target_rule.rounds.remove(key);
@@ -283,6 +269,7 @@ pub fn set_round_rule(
         bans_rule.rounds.remove(key);
     }
 
+    lifecycle::rules(&target_rule, &bans_rule, t.grand_advantage, &t.first_ban)?;
     let before = snapshot(conn, id)?;
     conn.execute(
         "UPDATE tournaments SET target_score = ?2, bans_per_round = ?3 WHERE id = ?1",
@@ -310,6 +297,7 @@ pub fn set_grand_advantage(conn: &Connection, id: i64, value: i64) -> Result<()>
     anyhow::ensure!((0..=3).contains(&value), "преимущество сетки — от нуля до трёх");
 
     let t = get(conn, id)?;
+    lifecycle::editable(conn, id)?;
     let target = t.target_score.at_key("grand", 1);
     anyhow::ensure!(
         value < target,
@@ -319,8 +307,7 @@ pub fn set_grand_advantage(conn: &Connection, id: i64, value: i64) -> Result<()>
     // Пока гранд-финал не начат, это обычная правка: счёт ещё не сложился.
     let started: i64 = conn.query_row(
         "SELECT COUNT(*) FROM matches m
-           JOIN match_actions a ON a.match_id = m.id
-          WHERE m.tournament_id = ?1 AND m.bracket = 'grand'",
+          WHERE m.tournament_id = ?1 AND m.bracket = 'grand' AND m.status <> 'pending'",
         params![id],
         |r| r.get(0),
     )?;
@@ -346,8 +333,15 @@ pub fn set_grand_advantage(conn: &Connection, id: i64, value: i64) -> Result<()>
 }
 
 pub fn delete(conn: &Connection, id: i64) -> Result<()> {
-    conn.execute("DELETE FROM tournaments WHERE id = ?1", params![id])?;
-    Ok(())
+    super::atomic(conn, || {
+        // Возвращаем перенос у незавершённого турнира. Итоги уже сыгранных
+        // турниров остаются в журнале после удаления из истории.
+        if matches!(status_of(conn, id)?.as_str(), "running" | "stopped") {
+            super::prize::return_carry(conn, id)?;
+        }
+        conn.execute("DELETE FROM tournaments WHERE id = ?1", params![id])?;
+        Ok(())
+    })
 }
 
 pub fn status_of(conn: &Connection, id: i64) -> Result<String> {
@@ -358,13 +352,22 @@ pub fn status_of(conn: &Connection, id: i64) -> Result<String> {
     )?)
 }
 
+pub(super) fn ensure_local(conn: &Connection, id: i64) -> Result<()> {
+    let imported: bool = conn.query_row(
+        "SELECT imported FROM tournaments WHERE id = ?1", [id], |r| r.get(0),
+    )?;
+    anyhow::ensure!(!imported, "Импортированная история доступна только для чтения");
+    Ok(())
+}
+
 /// Правка состава и сетки. До старта — свободно, после — только аварийная.
 /// Возвращает, идёт ли турнир: правка живого попадёт в журнал как аварийная.
 pub fn structural(conn: &Connection, id: i64, emergency: bool) -> Result<bool> {
     let status = status_of(conn, id)?;
     // Остановленный считается начатым: в нём уже играли, и пересобирать его
     // состав так же опасно, как у идущего.
-    let live = status == "running" || status == "finished" || status == "stopped";
+    anyhow::ensure!(status != "finished", "Сначала отмени итоговый расчёт турнира");
+    let live = status == "running" || status == "stopped";
     anyhow::ensure!(
         !live || emergency,
         "турнир уже идёт — включи аварийную правку, чтобы менять состав и сетку"
@@ -531,6 +534,11 @@ fn renumber_seeds(conn: &Connection, tournament_id: i64) -> Result<()> {
 }
 
 fn write_seeds(conn: &Connection, tournament_id: i64, order: &[i64]) -> Result<()> {
+    let mut expected: Vec<_> = players_of(conn, tournament_id)?.into_iter().map(|p| p.player_id).collect();
+    let mut actual = order.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    anyhow::ensure!(actual == expected, "В сеянии нужны все участники ровно один раз");
     for (i, player_id) in order.iter().enumerate() {
         conn.execute(
             "UPDATE tournament_players SET seed = ?3
@@ -660,6 +668,7 @@ pub fn set_player_color(
     player_id: i64,
     color: &str,
 ) -> Result<()> {
+    ensure_local(conn, tournament_id)?;
     let before = snapshot(conn, tournament_id)?;
     conn.execute(
         "UPDATE tournament_players SET color = ?3 WHERE tournament_id = ?1 AND player_id = ?2",
@@ -677,6 +686,7 @@ pub fn set_player_color(
 }
 
 pub fn set_pools(conn: &Connection, tournament_id: i64, pool_ids: &[i64]) -> Result<()> {
+    lifecycle::editable(conn, tournament_id)?;
     let before = snapshot(conn, tournament_id)?;
 
     conn.execute(
@@ -720,6 +730,7 @@ pub fn set_round_pool(
     key: &str,
     pool_id: Option<i64>,
 ) -> Result<()> {
+    lifecycle::editable(conn, tournament_id)?;
     let before = snapshot(conn, tournament_id)?;
     let t = get(conn, tournament_id)?;
     let mut map = t.pool_by_round.clone();
@@ -766,6 +777,7 @@ pub fn add_series(conn: &Connection, tournament_id: i64, series_id: i64) -> Resu
     let pools = super::series::live_pool_ids(conn, series_id)?;
     anyhow::ensure!(!pools.is_empty(), "в серии нет маппулов");
 
+    lifecycle::editable(conn, tournament_id)?;
     let before = snapshot(conn, tournament_id)?;
     let t = get(conn, tournament_id)?;
 
@@ -968,7 +980,7 @@ pub fn assign_pools(conn: &Connection, tournament_id: i64) -> Result<Vec<String>
         conn.execute(
             "UPDATE matches SET pool_id = ?4
               WHERE tournament_id = ?1 AND bracket = ?2 AND round = ?3
-                AND pool_id IS NULL",
+                AND pool_id IS NULL AND status = 'pending' AND pool_override = 0",
             params![tournament_id, bracket, round, pool],
         )?;
     }
@@ -992,7 +1004,7 @@ fn reassign_pools(conn: &Connection, tournament_id: i64) -> Result<()> {
         "UPDATE matches SET pool_id = NULL
           WHERE tournament_id = ?1
             AND NOT EXISTS (SELECT 1 FROM match_actions a WHERE a.match_id = matches.id)
-            AND status <> 'finished'",
+            AND status = 'pending' AND pool_override = 0",
         params![tournament_id],
     )?;
     assign_pools(conn, tournament_id)?;
@@ -1016,6 +1028,10 @@ fn stages_of(conn: &Connection, tournament_id: i64) -> Result<Vec<(String, i64)>
 
 /// Утверждает построенную сетку: с этого момента турнир идёт.
 pub fn confirm(conn: &Connection, id: i64) -> Result<()> {
+    super::atomic(conn, || confirm_inner(conn, id))
+}
+
+fn confirm_inner(conn: &Connection, id: i64) -> Result<()> {
     let status: String = conn.query_row(
         "SELECT status FROM tournaments WHERE id = ?1",
         params![id],
@@ -1028,6 +1044,7 @@ pub fn confirm(conn: &Connection, id: i64) -> Result<()> {
 
     // Сломанная призовая лестница не даёт запустить турнир: кто-то
     // заработал бы больше, проиграв раньше, и в эфире это заметят мгновенно.
+    lifecycle::startable(conn, id)?;
     super::prize::ensure_startable(conn, id)?;
     super::prize::carry_jackpot(conn, id)?;
 
@@ -1074,10 +1091,15 @@ pub fn resume(conn: &Connection, id: i64) -> Result<()> {
 /// Возвращает турнир в черновик вместе со сброшенной сеткой.
 /// Разрешено, только пока не сыграно ни одного матча по-настоящему.
 pub fn reopen(conn: &Connection, id: i64) -> Result<()> {
+    super::atomic(conn, || reopen_inner(conn, id))
+}
+
+fn reopen_inner(conn: &Connection, id: i64) -> Result<()> {
+    lifecycle::editable(conn, id)?;
     let played: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM match_actions a
-           JOIN matches m ON m.id = a.match_id
-          WHERE m.tournament_id = ?1",
+        "SELECT COUNT(*) FROM matches m WHERE m.tournament_id = ?1
+           AND (m.status <> 'pending' OR EXISTS (SELECT 1 FROM match_actions WHERE match_id = m.id)
+                OR EXISTS (SELECT 1 FROM lobby_games WHERE match_id = m.id))",
         params![id],
         |r| r.get(0),
     )?;
@@ -1086,6 +1108,7 @@ pub fn reopen(conn: &Connection, id: i64) -> Result<()> {
         "в сетке уже играли — пересобрать её значит потерять результаты"
     );
 
+    super::prize::return_carry(conn, id)?;
     conn.execute("DELETE FROM matches WHERE tournament_id = ?1", params![id])?;
     conn.execute(
         "UPDATE tournaments SET status = 'draft', bracket_size = 0, bye_seeds = NULL
@@ -1202,15 +1225,16 @@ pub fn promote(conn: &Connection, match_id: i64) -> Result<()> {
 
 /// Садит игрока на первое свободное место матча.
 fn seat_player(conn: &Connection, match_id: i64, player_id: i64) -> Result<()> {
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE matches
             SET player_a = CASE WHEN player_a IS NULL THEN ?2 ELSE player_a END,
                 player_b = CASE WHEN player_a IS NOT NULL AND player_b IS NULL
                                 THEN ?2 ELSE player_b END
-          WHERE id = ?1 AND (player_a IS NULL OR player_b IS NULL)
+          WHERE id = ?1 AND status = 'pending' AND (player_a IS NULL OR player_b IS NULL)
             AND player_a IS NOT ?2 AND player_b IS NOT ?2",
         params![match_id, player_id],
     )?;
+    anyhow::ensure!(changed == 1, "В следующем матче нет свободного места для игрока");
     Ok(())
 }
 
@@ -1532,7 +1556,7 @@ fn standings(conn: &Connection, t: &Tournament, matches: &[Match]) -> Result<Vec
             "SELECT s.mod, COUNT(*), COALESCE(SUM(a.winner_id = ?2), 0)
                FROM match_actions a
                JOIN matches m ON m.id = a.match_id
-               JOIN pool_slots s ON s.pool_id = m.pool_id AND s.slot_label = a.slot_label
+               JOIN match_slots s ON s.match_id = m.id AND s.slot_label = a.slot_label
               WHERE a.type = 'result' AND a.winner_id IS NOT NULL
                 AND m.tournament_id = ?1
                 AND (m.player_a = ?2 OR m.player_b = ?2)
@@ -1651,10 +1675,6 @@ pub fn reopen_if_finished(conn: &Connection, id: i64) -> Result<()> {
         return Ok(());
     }
 
-    // Джекпот, уехавший из этого турнира, возвращается: отменой последнего
-    // матча турнир снова открыт, и остаток посчитается заново.
-    super::prize::unroll_jackpot(conn, id)?;
-
     conn.execute(
         "UPDATE tournament_players SET placement = NULL WHERE tournament_id = ?1",
         params![id],
@@ -1663,21 +1683,21 @@ pub fn reopen_if_finished(conn: &Connection, id: i64) -> Result<()> {
         "UPDATE tournaments SET status = 'running', finished_at = NULL WHERE id = ?1",
         params![id],
     )?;
+    super::prize::reconcile(conn, id)?;
     Ok(())
 }
 
 /// Итоговые места: чем позже вылет, тем выше место.
 pub fn finish(conn: &Connection, id: i64) -> Result<()> {
-    let unfinished: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM matches
-          WHERE tournament_id = ?1 AND status <> 'finished'
-            AND player_a IS NOT NULL AND player_b IS NOT NULL",
-        params![id],
-        |r| r.get(0),
-    )?;
-    anyhow::ensure!(unfinished == 0, "в сетке остались несыгранные матчи");
+    lifecycle::playing(conn, id)?;
+    super::atomic(conn, || settle(conn, id))
+}
 
+pub(super) fn settle(conn: &Connection, id: i64) -> Result<()> {
+    lifecycle::bracket(conn, id)?;
+    anyhow::ensure!(all_played(conn, id)?, "В сетке остались несыгранные матчи");
     let champion = champion_of(conn, id)?;
+    anyhow::ensure!(champion.is_some(), "Победитель финала не определён");
 
     // Места проставляем с нуля: турнир могли переоткрыть отменой действия
     // и доиграть иначе.
@@ -1722,14 +1742,14 @@ pub fn finish(conn: &Connection, id: i64) -> Result<()> {
     }
 
     conn.execute(
-        "UPDATE tournaments SET status = 'finished', finished_at = datetime('now')
+        "UPDATE tournaments SET status = 'finished', finished_at = COALESCE(finished_at, datetime('now'))
           WHERE id = ?1",
         params![id],
     )?;
 
     // Невыданный остаток фонда не сгорает: с включённым джекпотом он уезжает
     // в фонд следующего турнира.
-    super::prize::roll_jackpot(conn, id)?;
+    super::prize::reconcile(conn, id)?;
     Ok(())
 }
 
@@ -1744,6 +1764,8 @@ pub fn snapshot(conn: &Connection, id: i64) -> Result<String> {
     Ok(conn.query_row(
         "SELECT json_object(
              'status',         t.status,
+             'prize',          t.prize,
+             'createdAt',      t.created_at,
              'bracketSize',    t.bracket_size,
              'targetScore',    t.target_score,
              'bansPerRound',   t.bans_per_round,
@@ -1755,7 +1777,7 @@ pub fn snapshot(conn: &Connection, id: i64) -> Result<String> {
              'finishedAt',     t.finished_at,
              'players', (SELECT json_group_array(json_object(
                    'playerId', tp.player_id, 'seed', tp.seed,
-                   'color', tp.color, 'placement', tp.placement))
+                   'color', tp.color, 'placement', tp.placement, 'isRookie', tp.is_rookie))
                  FROM tournament_players tp WHERE tp.tournament_id = t.id),
              'pools', (SELECT json_group_array(json_object(
                    'poolId', tpl.pool_id, 'position', tpl.position))
@@ -1768,14 +1790,31 @@ pub fn snapshot(conn: &Connection, id: i64) -> Result<String> {
                    'firstBanBy', m.first_ban_by, 'nextWin', m.next_win_slot,
                    'nextLose', m.next_lose_slot, 'startedAt', m.started_at,
                    'finishedAt', m.finished_at, 'target', m.target_score, 'bans', m.bans_each,
-                   'lobbyId', m.lobby_id))
+                   'lobbyId', m.lobby_id, 'poolOverride', m.pool_override,
+                   'poolOrder', m.pool_order))
                  FROM matches m WHERE m.tournament_id = t.id),
              'actions', (SELECT json_group_array(json_object(
                    'matchId', a.match_id, 'n', a.n, 'type', a.type, 'actorId', a.actor_id,
                    'slotLabel', a.slot_label, 'winnerId', a.winner_id,
                    'source', a.source, 'at', a.at))
                  FROM match_actions a JOIN matches m2 ON m2.id = a.match_id
-                WHERE m2.tournament_id = t.id)
+                WHERE m2.tournament_id = t.id ORDER BY a.match_id, a.n),
+             'slots', (SELECT json_group_array(json_object(
+                   'matchId', s.match_id, 'position', s.position, 'label', s.slot_label,
+                   'mod', s.mod, 'beatmapId', s.beatmap_id, 'map', json(s.beatmap_json),
+                   'stars', s.star_rating_with_mods))
+                 FROM match_slots s JOIN matches m ON m.id = s.match_id
+                WHERE m.tournament_id = t.id),
+             'lobbyGames', (SELECT json_group_array(json_array(
+                   g.match_id, g.game_id, g.beatmap_id, g.beatmapset_id, g.title,
+                   g.start_time, g.end_time, g.mods, g.total_length, g.created_at))
+                 FROM lobby_games g JOIN matches m ON m.id = g.match_id
+                WHERE m.tournament_id = t.id),
+             'lobbyScores', (SELECT json_group_array(json_array(
+                   g.game_id, s.osu_user_id, s.total_score, s.accuracy, s.max_combo,
+                   s.passed, s.score_rank, s.mods, s.great, s.ok, s.meh, s.miss))
+                 FROM lobby_scores s JOIN lobby_games g ON g.id = s.game_id
+                 JOIN matches m ON m.id = g.match_id WHERE m.tournament_id = t.id)
            )
            FROM tournaments t WHERE t.id = ?1",
         params![id],
@@ -1791,6 +1830,7 @@ fn restore(conn: &Connection, id: i64, snap: &str) -> Result<()> {
     conn.execute(
         "UPDATE tournaments
             SET status          = json_extract(?2, '$.status'),
+                prize           = json_extract(?2, '$.prize'),
                 bracket_size    = json_extract(?2, '$.bracketSize'),
                 target_score    = json_extract(?2, '$.targetScore'),
                 bans_per_round  = json_extract(?2, '$.bansPerRound'),
@@ -1820,9 +1860,10 @@ fn restore(conn: &Connection, id: i64, snap: &str) -> Result<()> {
     )?;
 
     conn.execute(
-        "INSERT INTO tournament_players (tournament_id, player_id, seed, color, placement)
+        "INSERT INTO tournament_players (tournament_id, player_id, seed, color, placement, is_rookie)
          SELECT ?1, json_extract(v.value, '$.playerId'), json_extract(v.value, '$.seed'),
-                json_extract(v.value, '$.color'), json_extract(v.value, '$.placement')
+                json_extract(v.value, '$.color'), json_extract(v.value, '$.placement'),
+                json_extract(v.value, '$.isRookie')
            FROM json_each(json_extract(?2, '$.players')) v",
         params![id, snap],
     )?;
@@ -1837,7 +1878,7 @@ fn restore(conn: &Connection, id: i64, snap: &str) -> Result<()> {
         "INSERT INTO matches
            (id, tournament_id, bracket, round, slot_in_bracket, player_a, player_b, pool_id,
             status, winner_id, is_walkover, is_manual_edit, first_ban_by,
-            started_at, finished_at, target_score, bans_each, lobby_id)
+            started_at, finished_at, target_score, bans_each, lobby_id, pool_override, pool_order)
          SELECT json_extract(v.value, '$.id'), ?1,
                 json_extract(v.value, '$.bracket'), json_extract(v.value, '$.round'),
                 json_extract(v.value, '$.slot'), json_extract(v.value, '$.playerA'),
@@ -1846,7 +1887,8 @@ fn restore(conn: &Connection, id: i64, snap: &str) -> Result<()> {
                 json_extract(v.value, '$.walkover'), json_extract(v.value, '$.manual'),
                 json_extract(v.value, '$.firstBanBy'), json_extract(v.value, '$.startedAt'),
                 json_extract(v.value, '$.finishedAt'), json_extract(v.value, '$.target'),
-                json_extract(v.value, '$.bans'), json_extract(v.value, '$.lobbyId')
+                json_extract(v.value, '$.bans'), json_extract(v.value, '$.lobbyId'),
+                json_extract(v.value, '$.poolOverride'), json_extract(v.value, '$.poolOrder')
            FROM json_each(json_extract(?2, '$.matches')) v",
         params![id, snap],
     )?;
@@ -1872,6 +1914,28 @@ fn restore(conn: &Connection, id: i64, snap: &str) -> Result<()> {
                 json_extract(v.value, '$.source'), json_extract(v.value, '$.at')
            FROM json_each(json_extract(?2, '$.actions')) v",
         params![id, snap],
+    )?;
+    conn.execute(
+        "INSERT INTO match_slots(match_id, position, slot_label, mod, beatmap_id,
+                                 beatmap_json, star_rating_with_mods)
+         SELECT value->>'matchId', value->>'position', value->>'label', value->>'mod',
+                value->>'beatmapId', value->>'map', value->>'stars'
+           FROM json_each(?1, '$.slots')", [snap],
+    )?;
+    conn.execute(
+        "INSERT INTO lobby_games(match_id, game_id, beatmap_id, beatmapset_id, title,
+                                 start_time, end_time, mods, total_length, created_at)
+         SELECT value->>0, value->>1, value->>2, value->>3, value->>4, value->>5,
+                value->>6, value->>7, value->>8, value->>9
+           FROM json_each(?1, '$.lobbyGames')", [snap],
+    )?;
+    conn.execute(
+        "INSERT INTO lobby_scores(game_id, osu_user_id, total_score, accuracy, max_combo,
+                                  passed, score_rank, mods, great, ok, meh, miss)
+         SELECT g.id, value->>1, value->>2, value->>3, value->>4, value->>5, value->>6,
+                value->>7, value->>8, value->>9, value->>10, value->>11
+           FROM json_each(?1, '$.lobbyScores') v JOIN lobby_games g ON g.game_id = (v.value->>0)",
+        [snap],
     )?;
     Ok(())
 }
@@ -1908,22 +1972,25 @@ pub fn push_edit(
     Ok(n)
 }
 
-/// Отпечаток сыгранного: по матчу и числу действий в нём.
-///
-/// По нему видно, играли ли после правки. Время для этого не годится: правку
-/// и следующий за ней бан разделяют миллисекунды, а `datetime('now')` считает
-/// секундами — отмена оказывалась бы запрещена или разрешена по случайности.
+/// Сравниваем содержимое действий, привязки и статус. Даже при той же
+/// длине журнала бан мог смениться, а после остановки нельзя возобновлять игру.
 fn play_state(conn: &Connection, id: i64) -> Result<String> {
     Ok(conn.query_row(
-        "SELECT COALESCE(GROUP_CONCAT(line, ','), '') FROM (
-             SELECT a.match_id || ':' || COUNT(*) AS line
-               FROM match_actions a JOIN matches m ON m.id = a.match_id
-              WHERE m.tournament_id = ?1
-              GROUP BY a.match_id
-              ORDER BY a.match_id
-         )",
-        params![id],
-        |r| r.get(0),
+        "SELECT json_object(
+           'status', t.status, 'prize', t.prize,
+           'players', (SELECT json_group_array(json_array(player_id, seed, is_rookie)
+                          ORDER BY player_id) FROM tournament_players WHERE tournament_id = t.id),
+           'matches', (SELECT json_group_object(m.id, json_array(
+               m.status, m.player_a, m.player_b, m.winner_id, m.first_ban_by, m.lobby_id, m.pool_id,
+               (SELECT json_group_array(json_array(n, type, actor_id, slot_label, winner_id, source, at)
+                        ORDER BY n) FROM match_actions a WHERE a.match_id = m.id),
+               (SELECT json_group_array(json_array(game_id,
+                  (SELECT COUNT(*) FROM lobby_scores s WHERE s.game_id = g.id))
+                  ORDER BY game_id) FROM lobby_games g
+                 WHERE g.match_id = m.id)))
+              FROM matches m WHERE m.tournament_id = t.id))
+           FROM tournaments t WHERE t.id = ?1",
+        [id], |r| r.get(0),
     )?)
 }
 
@@ -1961,48 +2028,14 @@ fn last_undoable(conn: &Connection, id: i64) -> Option<(i64, String, String, Str
     .ok()
 }
 
-/// Сколько матчей сыграли после правки. Пока их нет, отмена честна:
-/// пересчёт вернёт турнир в состояние, которое действительно было.
-fn played_since(conn: &Connection, id: i64, marker: &str) -> Result<i64> {
-    let parse = |raw: &str| -> std::collections::HashMap<String, String> {
-        raw.split(',')
-            .filter(|part| !part.is_empty())
-            .filter_map(|part| part.split_once(':'))
-            .map(|(m, n)| (m.to_string(), n.to_string()))
-            .collect()
-    };
-
-    let was = parse(marker);
-    let now = parse(&play_state(conn, id)?);
-
-    // Матч, у которого журнал стал другим, — это матч, который трогали.
-    let mut touched = 0;
-    for (match_id, count) in &now {
-        if was.get(match_id) != Some(count) {
-            touched += 1;
-        }
-    }
-    for match_id in was.keys() {
-        if !now.contains_key(match_id) {
-            touched += 1;
-        }
-    }
-    Ok(touched)
-}
-
-/// Почему отмена недоступна. `None` — можно отменять.
 fn undo_blocked(conn: &Connection, id: i64) -> Result<Option<String>> {
     let Some((_, marker, _, _)) = last_undoable(conn, id) else {
         return Ok(Some("правок пока нет".to_string()));
     };
-    let played = played_since(conn, id, &marker)?;
-    if played == 0 {
-        return Ok(None);
+    if marker != play_state(conn, id)? {
+        return Ok(Some("После правки изменились матчи, состав, фонд или статус турнира. Отмена перезаписала бы эти изменения.".into()));
     }
-    Ok(Some(format!(
-        "после этой правки сыграли {played} {} — отменяй их сначала",
-        matches_word(played)
-    )))
+    Ok(None)
 }
 
 /// «1 матч», «2 матча», «5 матчей»: без этого предупреждение читается
@@ -2034,19 +2067,19 @@ fn plural(n: i64, one: &'static str, few: &'static str, many: &'static str) -> &
 /// отменённой заполняется `undone_by`. История вмешательств должна оставаться
 /// видимой — иначе она перестаёт быть историей.
 pub fn undo_last_edit(conn: &Connection, id: i64) -> Result<()> {
-    let Some((n, marker, before, note)) = last_undoable(conn, id) else {
-        anyhow::bail!("отменять нечего: правок нет");
-    };
+    super::atomic(conn, || undo_edit(conn, id))
+}
 
-    let played = played_since(conn, id, &marker)?;
-    anyhow::ensure!(
-        played == 0,
-        "после этой правки сыграли {played} {} — отмени их сначала",
-        matches_word(played)
-    );
-
+fn undo_edit(conn: &Connection, id: i64) -> Result<()> {
+    ensure_local(conn, id)?;
+    if let Some(reason) = undo_blocked(conn, id)? {
+        anyhow::bail!("{reason}");
+    }
+    let (n, _, before, note) = last_undoable(conn, id)
+        .ok_or_else(|| anyhow::anyhow!("правок пока нет"))?;
     let now = snapshot(conn, id)?;
     restore(conn, id, &before)?;
+    super::prize::reconcile(conn, id)?;
     let pair = push_edit(
         conn,
         id,
@@ -2309,8 +2342,6 @@ pub fn editor(conn: &Connection, id: i64) -> Result<EditorState> {
         matches_started,
         matches_played,
         projected_matches,
-        emergency_available: t.status == "running"
-            || t.status == "finished"
-            || t.status == "stopped",
+        emergency_available: !t.imported && matches!(t.status.as_str(), "running" | "finished" | "stopped"),
     })
 }

@@ -29,6 +29,8 @@ export type After =
 /** Предложение вывести кадр. */
 export interface Proposal {
   id: SceneId;
+  /** Источник автоматической сцены. При отмене хода снимаем только его кадры. */
+  source?: { matchId: number; actions: number; finished: boolean };
   /** Ключ объекта для сцен «по объекту»: игрок или пара. */
   objectKey: string;
   /** Что именно покажет — строка карточки в пульте. */

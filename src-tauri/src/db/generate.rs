@@ -350,9 +350,15 @@ impl Scope {
 
 /// Слот шаблона под мод-тег. У пула, собранного руками, шаблона нет — тогда
 /// слот описывается одним мод-тегом без прочих условий.
-fn template_slot_for(template: Option<&PoolTemplate>, mod_tag: &str) -> TemplateSlot {
-    if let Some(found) = template.and_then(|t| t.slots.iter().find(|s| s.mod_tag == mod_tag)) {
-        return found.clone();
+fn template_slot_for(template: Option<&PoolTemplate>, mod_tag: &str, mut index: usize) -> TemplateSlot {
+    if let Some(t) = template {
+        for slot in t.slots.iter().filter(|s| s.mod_tag == mod_tag) {
+            let count = slot.count.clamp(1, 32) as usize;
+            if index < count {
+                return slot.clone();
+            }
+            index -= count;
+        }
     }
     TemplateSlot {
         id: 0,
@@ -462,19 +468,22 @@ fn groups_for(
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut per_slot = Vec::with_capacity(pool.slots.len());
 
+    let mut counters = HashMap::new();
     for slot in &pool.slots {
+        let n = counters.entry(&slot.mod_tag).or_insert(0usize);
+        let tpl_slot = template_slot_for(template, &slot.mod_tag, *n);
+        *n += 1;
         let own = match &slot.sources {
             Some(set) => serde_json::to_string(set)?,
             None => String::new(),
         };
-        let key = format!("{}|{own}", slot.mod_tag);
+        let key = format!("{}|{}|{own}", slot.mod_tag, tpl_slot.id);
 
         if let Some(found) = index.get(&key) {
             per_slot.push(*found);
             continue;
         }
 
-        let tpl_slot = template_slot_for(template, &slot.mod_tag);
         let levels = supply::slot_levels(
             slot.sources.clone(),
             pool,
@@ -678,19 +687,15 @@ pub fn fill(conn: &Connection, pool_id: i64, scope: Scope) -> Result<GenReport> 
         ready.push(ban);
     }
 
-    // Карты из слотов, которые сейчас освобождаются, снова свободны. Без этого
-    // пул, исключающий свою же серию, перекатом опустошал бы себя: его старые
-    // карты попадали бы в запрет за миг до того, как их снимут со слотов.
-    let released: HashSet<i64> = pool
-        .slots
-        .iter()
-        .filter(|s| !scope.holds(s))
-        .filter_map(|s| s.beatmap_id)
-        .collect();
-    if !released.is_empty() {
-        for r in ready.iter_mut() {
-            if let Some(ids) = r.ids.as_mut() {
-                ids.retain(|id| !released.contains(id));
+    // Освобождаем только вклад самого пула в исключение своей серии.
+    // Явные запреты карт, авторов и других пулов сохраняют силу, даже если
+    // запретили карту из текущего слота или она имеется ещё и у соседей.
+    for rule in ready.iter_mut().filter(|r| r.live()) {
+        if let ExclusionTarget::Series { id } = rule.raw.target {
+            if Some(id) == pool.series_id {
+                let others: Vec<_> = series::pool_ids(conn, id)?.into_iter()
+                    .filter(|p| *p != pool.id).collect();
+                rule.ids = Some(pools::beatmaps_in_pools(conn, &others)?.into_iter().collect());
             }
         }
     }
@@ -1203,7 +1208,8 @@ pub fn slot_candidates(
         .as_ref()
         .map(|t| t.rules.clone())
         .unwrap_or_default();
-    let tpl_slot = template_slot_for(template.as_ref(), &slot.mod_tag);
+    let n = pool.slots[..index].iter().filter(|s| s.mod_tag == slot.mod_tag).count();
+    let tpl_slot = template_slot_for(template.as_ref(), &slot.mod_tag, n);
 
     let series_sources = match pool.series_id {
         Some(id) => series::get(conn, id)?.sources,

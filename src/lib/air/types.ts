@@ -787,8 +787,9 @@ export interface LobbyUser {
 export interface LobbyUpdate {
   matchId: number;
   roomId: number;
+  revision: number;
   currentGameId: number | null;
-  at: string;
+  at: string | null;
   games: LobbyGame[];
   users: LobbyUser[];
   error: string | null;

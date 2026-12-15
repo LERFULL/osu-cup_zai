@@ -13,6 +13,7 @@ import { useState } from 'react';
 import { Button, Field } from '@/components';
 import { sceneMeta } from '@/lib/air/catalog';
 import { useAir } from '@/lib/air/store';
+import { lobbyStatus } from '@/lib/air/lobby';
 import { playlistSummary } from '@/lib/air/playlist';
 import { isTauri } from '@/lib/host';
 import { leftLabel, QUICK, useFrame } from './shared';
@@ -35,6 +36,7 @@ export function Panel() {
   if (status?.live !== true) return null;
 
   const plan = air.plan();
+  const connection = lobbyStatus(lobby);
   const previewSrc = inTauri
     ? status.localUrl
     : `${window.location.origin}/air.html?transport=channel`;
@@ -118,15 +120,9 @@ export function Panel() {
 
           {/* Состояние лобби — раньше оно было невидимым: судья не отличал
               «привязано и читается» от «привязано, но молчит». */}
-          {watching.lobbyId !== null ? (
-            <div className={lobby?.error === null && lobby?.at !== null ? s.lobbyOk : s.lobbyBad}>
-              {lobby === null
-                ? 'лобби: опрос не поднят'
-                : lobby.error !== null
-                  ? `лобби: ${lobby.error}`
-                  : lobby.at !== null
-                    ? `лобби читается · ${new Date(lobby.at).toLocaleTimeString()}`
-                    : 'лобби: первый опрос…'}
+          {watching.lobbyId !== null && watching.status === 'running' ? (
+            <div role="status" className={connection.live ? s.lobbyOk : s.lobbyBad}>
+              Лобби {watching.lobbyId} · {connection.detail}
             </div>
           ) : null}
         </div>

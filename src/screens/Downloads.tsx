@@ -16,6 +16,8 @@ https://osu.ppy.sh/beatmapsets/1084284`;
 /** Как называется то, что происходит с пачкой прямо сейчас. */
 function stageName(stage: ImportBatch['stage']): string {
   switch (stage) {
+    case 'offline':
+      return 'Жду соединения с osu!';
     case 'fetching':
       return 'Тяну с osu!';
     case 'skillsets':

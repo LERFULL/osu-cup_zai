@@ -266,6 +266,7 @@ export interface ParsedLinks {
 /** Карты попадают в библиотеку только на стадии saving — когда пачка скачалась целиком. */
 export type ImportStage =
   | 'queued'
+  | 'offline'
   | 'fetching'
   | 'saving'
   | 'covers'
@@ -880,6 +881,7 @@ export interface Tournament {
   id: number;
   name: string;
   status: TournamentStatus;
+  imported: boolean;
   /** Фактическое число игроков, а не округление вверх до степени двойки. */
   bracketSize: number;
   targetScore: ByRound;
@@ -1065,6 +1067,7 @@ export interface PrizeView {
   fundEffective: number;
   /** Сколько остаётся движку после надстроек. */
   engineShare: number;
+  underdogReserve: number;
   ladder: PlaceLadder[];
   check: LadderCheck;
   note: string | null;
@@ -1298,6 +1301,9 @@ export type Phase =
   | { kind: 'finished'; winner: number | null };
 
 export interface MatchState extends Match {
+  tournamentStatus: TournamentStatus;
+  imported: boolean;
+  firstBanRule: FirstBan;
   tournamentName: string;
   players: TournamentPlayer[];
   rows: MatchRow[];

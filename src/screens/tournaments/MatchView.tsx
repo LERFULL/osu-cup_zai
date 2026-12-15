@@ -12,7 +12,12 @@ import type {
 } from '@/lib/types';
 import { coverUrl } from '@/lib/format';
 import * as ipc from '@/lib/ipc';
+import { canUndoAction, matchKey } from '@/lib/matchKeys';
+import { copyImage, renderMatchImage } from '@/lib/exportImage';
+import { MatchCorrection, type Correction } from './editor/MatchCorrection';
 import { useAir } from '@/lib/air/store';
+import { applySnapshot, latestLobby, lobbyStatus, matchLobbyId } from '@/lib/air/lobby';
+import type { LobbyUpdate } from '@/lib/air/types';
 import { useApp } from '@/store/app';
 import { Panel } from '@/screens/air/Panel';
 import s from './MatchView.module.css';
@@ -22,23 +27,57 @@ interface Props {
   onClose: () => void;
 }
 
-/**
- * Номер мультиплеерного матча из вставленной строки. Ссылка на матч
- * (`/matches/123456`) разбирается первой — иначе первый номер из ссылки
- * на карту внутри описания матча привязал бы не то лобби.
- */
-function matchLobbyId(raw: string): number | null {
-  const byUrl = /(?:^|\/)matches\/(\d{5,})/.exec(raw);
-  if (byUrl !== null && byUrl[1] !== undefined) return Number(byUrl[1]);
-  const plain = /(\d{5,})/.exec(raw);
-  return plain !== null && plain[1] !== undefined ? Number(plain[1]) : null;
+/** Подписка до чтения снимка закрывает гонку с первым ответом osu!. */
+function useMatchLobby(matchId: number, roomId: number | null) {
+  const [snapshot, setSnapshot] = useState<LobbyUpdate | null>(null);
+  useEffect(() => {
+    setSnapshot(null);
+    if (roomId === null) return;
+    const binding = { id: matchId, lobbyId: roomId };
+    let disposed = false;
+    let off: (() => void) | undefined;
+    let current: LobbyUpdate | null = null;
+    const receive = (update: LobbyUpdate) => {
+      if (disposed) return;
+      current = latestLobby(binding, current, update);
+      setSnapshot(current);
+    };
+    let reading = false;
+    const refresh = async () => {
+      if (reading || disposed) return;
+      reading = true;
+      const before = current;
+      const result = await ipc.lobbySnapshot(matchId).catch(() => null);
+      reading = false;
+      if (disposed) return;
+      current = applySnapshot(binding, before, current, result);
+      setSnapshot(current);
+    };
+    void ipc.onAirLobby(receive).then((unsubscribe) => {
+      if (disposed) unsubscribe();
+      else off = unsubscribe;
+    }).catch(() => undefined).then(() => {
+      if (!disposed) void refresh();
+    });
+    // Восстановление при пропущенном событии WebView, без нового запроса к osu!.
+    const timer = window.setInterval(() => void refresh(), 15000);
+    return () => {
+      disposed = true;
+      off?.();
+      window.clearInterval(timer);
+    };
+  }, [matchId, roomId]);
+  return latestLobby({ id: matchId, lobbyId: roomId }, null, snapshot);
 }
 
 /** Строка состояния: чей ход и что он делает. */
 function turnLine(m: MatchState, name: (id: number | null) => string): string {
+  if (m.tournamentStatus === 'stopped') return 'Турнир остановлен';
+  if (m.tournamentStatus === 'seeded' || m.tournamentStatus === 'draft') return 'Сначала запусти турнир';
+  if (m.players.length < 2 && m.phase.kind !== 'finished') return 'Ждём второго участника';
   switch (m.phase.kind) {
     case 'notStarted':
-      return m.poolId === null ? 'Выбери маппул' : 'Кто банит первым?';
+      return m.poolId === null ? 'Выбери маппул' : 'Можно начинать матч';
     case 'ban':
       return `Ход ${name(m.phase.actor)} — бан ${Math.floor(m.phase.done / 2) + 1} из ${
         m.phase.total / 2
@@ -155,16 +194,25 @@ export function MatchView({ id, onClose }: Props) {
   const [prize, setPrize] = useState<PrizeView | null>(null);
   const [menu, setMenu] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  /** Идёт ли сбор статистики из лобби. Привязка и опрос — одно действие. */
-  const [polling, setPolling] = useState(false);
+  const roomId = m?.tournamentStatus === 'running' && m.status !== 'finished' ? m.lobbyId : null;
+  const lobby = useMatchLobby(id, roomId);
+  const connection = lobbyStatus(lobby);
 
   /**
    * Эфир идёт. Панель встаёт рядом с судейством, потому что хост судит здесь,
    * а уходить за кадрами на другой экран — это ровно то время, которое эфир
    * должен экономить.
    */
-  const airLive = useAir((st) => st.status?.live === true);
+  const airLive = useAir((st) => st.status?.live === true && st.status.tournamentId === m?.tournamentId);
   const [busy, setBusy] = useState(false);
+  const active = useRef(false);
+  const [ask, setAsk] = useState<Correction | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(null), 2500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
 
   // Подсказки первого матча: показываются, пока пользователь не сказал
   // «больше не показывать». Решение живёт в конфиге — на весь приложение.
@@ -198,7 +246,6 @@ export function MatchView({ id, onClose }: Props) {
       } catch {
         setPrize(null);
       }
-      setPolling(await ipc.lobbyRunning(id).catch(() => false));
     } catch (e) {
       setError(String(e));
     }
@@ -210,6 +257,8 @@ export function MatchView({ id, onClose }: Props) {
 
   /** Любое действие возвращает состояние целиком — держим только его. */
   const run = useCallback(async (work: () => Promise<MatchState>) => {
+    if (active.current) return;
+    active.current = true;
     setBusy(true);
     try {
       const next = await work();
@@ -224,55 +273,50 @@ export function MatchView({ id, onClose }: Props) {
     } catch (e) {
       setError(String(e));
     } finally {
+      active.current = false;
       setBusy(false);
     }
   }, []);
 
-  // Горячие клавиши: цифра выбирает строку, B банит, P пикает,
-  // стрелки отдают карту игроку, Ctrl+Z отменяет, Esc уходит к сетке.
+  const copy = useCallback(async () => {
+    if (!m || active.current) return;
+    try {
+      const result = await copyImage(await renderMatchImage(m), `match-${m.id}.png`);
+      setCopied(result === 'clipboard' ? 'Скопировано' : 'PNG скачан');
+    } catch (e) {
+      setError(String(e));
+    }
+  }, [m]);
+
   const [cursor, setCursor] = useState(0);
+  const slots = useRef<(HTMLDivElement | null)[]>([]);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (m === null) return;
-      // Пока открыты подсказки, экран матча модален: случайная клавиша
-      // не должна забанить карту.
-      if (hintsOpen) return;
-      if (e.key === 'Escape') {
-        onClose();
-        return;
-      }
-      if (e.ctrlKey && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        void run(() => ipc.undoMatchAction(id));
-        return;
-      }
-
-      if (/^[0-9]$/.test(e.key)) {
-        // 1–9 — строки по порядку, 0 — десятая.
-        const index = e.key === '0' ? 9 : Number(e.key) - 1;
-        if (index < m.rows.length) setCursor(index);
-        return;
-      }
-
-      const row = m.rows[cursor];
-      if (row === undefined) return;
-
-      const key = e.key.toLowerCase();
-      if (key === 'b' || key === 'и') {
-        void run(() => ipc.banSlot(id, row.slotLabel));
-      } else if (key === 'p' || key === 'з') {
-        void run(() => ipc.pickSlot(id, row.slotLabel));
-      } else if (e.key === 'ArrowLeft' && m.playerA !== null) {
-        void run(() => ipc.recordResult(id, m.playerA as number));
-      } else if (e.key === 'ArrowRight' && m.playerB !== null) {
-        void run(() => ipc.recordResult(id, m.playerB as number));
+      if (m === null || hintsOpen || ask || menu || active.current || e.defaultPrevented) return;
+      if (e.target instanceof HTMLElement &&
+          (e.target.isContentEditable || e.target.closest('input,textarea,select,[role="dialog"]'))) return;
+      const action = matchKey(e, m, cursor);
+      if (!action) return;
+      e.preventDefault();
+      switch (action.kind) {
+        case 'close': onClose(); break;
+        case 'copy': void copy(); break;
+        case 'undo': void run(() => ipc.undoMatchAction(id)); break;
+        case 'select':
+          setCursor(action.index);
+          slots.current[action.index]?.scrollIntoView({ block: 'nearest' });
+          break;
+        case 'ban': void run(() => ipc.banSlot(id, action.slot)); break;
+        case 'pick': void run(() => ipc.pickSlot(id, action.slot)); break;
+        case 'winner': void run(() => ipc.recordResult(id, action.player)); break;
       }
     }
-
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [m, cursor, id, onClose, run, hintsOpen]);
+    // Кнопки строки останавливают всплытие, чтобы Enter не нажал её дважды.
+    // Команды судьи должны работать и после клика по этим кнопкам.
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [m, cursor, id, onClose, run, hintsOpen, menu, ask, copy]);
 
   if (m === null) {
     return (
@@ -298,9 +342,10 @@ export function MatchView({ id, onClose }: Props) {
   const avatar = (pid: number | null) =>
     pid === null ? null : (byId.get(pid)?.avatarPath ?? null);
 
-  const canBan = state.phase.kind === 'ban';
-  const canPick = state.phase.kind === 'pick';
-  const waitingResult = state.phase.kind === 'result';
+  const playing = state.tournamentStatus === 'running' && state.status !== 'finished' && state.players.length === 2;
+  const canBan = playing && state.phase.kind === 'ban';
+  const canPick = playing && state.phase.kind === 'pick';
+  const waitingResult = playing && state.phase.kind === 'result';
 
   // Строки идут группами по мод-тегам — так маппул читается, а не сливается
   // в один длинный список.
@@ -349,19 +394,20 @@ export function MatchView({ id, onClose }: Props) {
         <div className={s.right}>
           <Button
             size="sm"
-            disabled={busy || state.actions.length === 0}
+            disabled={busy || !canUndoAction(state)}
             onClick={() => void run(() => ipc.undoMatchAction(id))}
             title="Отменить последнее действие (Ctrl+Z)"
           >
             ↶ Отменить
           </Button>
-          <div className={s.wrap}>
-            <Button size="sm" onClick={() => setMenu(menu === 'more' ? null : 'more')}>
+          <Button size="sm" disabled={busy} onClick={() => void copy()} title="Скопировать картинку матча (Ctrl+C)">
+            {copied ?? 'Картинкой'}
+          </Button>
+          {playing && <div className={s.wrap}>
+            <Button size="sm" disabled={busy} onClick={() => setMenu(menu === 'more' ? null : 'more')}>
               ⋯
             </Button>
             <Menu open={menu === 'more'} onClose={() => setMenu(null)} align="right">
-              {/* Пул раздан по раунду заранее — здесь только правка,
-                  если для конкретного матча нужен другой. */}
               {state.actions.length === 0
                 ? pools.map((p) => (
                     <MenuItem
@@ -384,7 +430,7 @@ export function MatchView({ id, onClose }: Props) {
                   key={p.playerId}
                   onClick={() => {
                     setMenu(null);
-                    void run(() => ipc.setMatchWalkover(id, p.playerId));
+                    setAsk({ kind: 'walkover', winner: p });
                   }}
                   note="Карты в статистику не пойдут"
                 >
@@ -397,13 +443,7 @@ export function MatchView({ id, onClose }: Props) {
                   key={`manual-${p.playerId}`}
                   onClick={() => {
                     setMenu(null);
-                    const raw = window.prompt(
-                      `Счёт матча в формате «${name(state.playerA)}:${name(state.playerB)}», например 4:2`,
-                    );
-                    if (raw === null) return;
-                    const [a, b] = raw.split(':').map((x) => Number(x.trim()));
-                    if (!Number.isFinite(a) || !Number.isFinite(b)) return;
-                    void run(() => ipc.setMatchManualResult(id, p.playerId, a as number, b as number));
+                    setAsk({ kind: 'score', winner: p });
                   }}
                   note="Журнал банов и пиков будет заменён"
                 >
@@ -411,9 +451,20 @@ export function MatchView({ id, onClose }: Props) {
                 </MenuItem>
               ))}
             </Menu>
-          </div>
+          </div>}
         </div>
       </header>
+
+      {ask !== null && playing && (
+        <MatchCorrection m={state} players={state.players} ask={ask}
+          title={`${name(state.playerA)} — ${name(state.playerB)}`}
+          cancel={() => setAsk(null)}
+          confirm={(work) => {
+            setAsk(null);
+            void run(work);
+          }}
+        />
+      )}
 
       {error !== null ? <div className={s.error}>{error}</div> : null}
 
@@ -462,7 +513,7 @@ export function MatchView({ id, onClose }: Props) {
 
           <FundBar m={state} prize={prize} name={name} />
 
-          {state.poolId === null ? (
+          {!playing ? null : state.poolId === null ? (
             <div className={s.setup}>
               <div className={s.setupTitle}>Маппул матча</div>
               <div className={s.chips}>
@@ -484,13 +535,21 @@ export function MatchView({ id, onClose }: Props) {
             </div>
           ) : state.firstBanBy === null ? (
             <div className={s.setup}>
-              <div className={s.setupTitle}>Кто банит первым</div>
+              <div className={s.setupTitle}>
+                Первый бан — {state.firstBanRule === 'random' ? 'жеребьёвка'
+                  : state.firstBanRule === 'higherSeed' ? 'у высшего посева' : 'у низшего посева'}
+              </div>
+              <Button variant="primary" disabled={busy} onClick={() => void run(() => ipc.startMatch(id))}>
+                Начать матч
+              </Button>
+              <span className={s.muted}>Или выбери первого вручную</span>
               <div className={s.chips}>
                 {state.players.map((p) => (
                   <button
                     key={p.playerId}
                     className={s.chip}
                     type="button"
+                    disabled={busy}
                     onClick={() => void run(() => ipc.setMatchFirstBan(id, p.playerId))}
                   >
                     {p.nickname}
@@ -504,7 +563,7 @@ export function MatchView({ id, onClose }: Props) {
               очков, точности и комбо. Матчу оно не нужно вовсе, поэтому поле
               необязательное и стоит одной строкой. Привязка сразу включает
               сбор статистики — отдельной кнопки «начать опрос» нет. */}
-          <div className={s.lobby}>
+          {playing && <div className={s.lobby}>
             <span className={s.lobbyLabel}>Лобби osu!</span>
             {state.lobbyId === null ? (
               <button
@@ -539,15 +598,13 @@ export function MatchView({ id, onClose }: Props) {
                   {state.lobbyId}
                 </a>
                 <span
-                  className={[s.lobbyState, polling ? s.lobbyLive : s.lobbyIdle].join(' ')}
-                  title={
-                    polling
-                      ? 'Приложение читает события лобби и пишет статистику карт в профили игроков'
-                      : 'Привязка есть, но опрос не идёт: матч ещё не начат или уже завершён'
-                  }
+                  role="status"
+                  className={[s.lobbyState, connection.live ? s.lobbyLive : s.lobbyIdle].join(' ')}
+                  title={connection.detail}
                 >
-                  {polling ? 'собираю' : 'не собираю'}
+                  {connection.label}
                 </span>
+                {lobby?.error && <span className={s.lobbyError}>{connection.detail}</span>}
                 <button
                   className={s.lobbyLink}
                   type="button"
@@ -562,24 +619,25 @@ export function MatchView({ id, onClose }: Props) {
                 </button>
               </>
             )}
-          </div>
+          </div>}
 
           <div className={s.pool}>
             {groups.map((group) => (
-              <div key={group.mod} className={s.group}>
+              <div key={group.rows[0]?.slotLabel} className={s.group}>
                 {group.rows.map((row) => {
                   const index = state.rows.indexOf(row);
-                  const clickable = row.state.kind === 'free' && (canBan || canPick) && !busy;
+                  const clickable = row.beatmap !== null && row.state.kind === 'free' && (canBan || canPick) && !busy;
                   const map = row.beatmap;
                   const stars = row.starRatingWithMods ?? map?.difficultyRating ?? 0;
 
                   return (
                     <div
                       key={row.slotLabel}
+                      ref={(el) => { slots.current[index] = el; }}
                       className={[s.slot, index === cursor ? s.cursor : null]
                         .filter(Boolean)
                         .join(' ')}
-                      onMouseEnter={() => setCursor(index)}
+                      onMouseMove={() => setCursor(index)}
                     >
                       <MapRow
                         {...rowEnd(row, stars, map)}
@@ -647,7 +705,8 @@ export function MatchView({ id, onClose }: Props) {
           </div>
 
           <div className={s.keys}>
-            1–9 выбрать строку · B бан · P пик · ← → победитель · Ctrl+Z отменить · Esc к сетке
+            {playing && '1–9 и 0 выбрать строку · B бан · P пик · ← → победитель · '}
+            {canUndoAction(state) && 'Ctrl+Z отменить · '}Ctrl+C картинка · Esc к сетке
           </div>
         </div>
 

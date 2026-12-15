@@ -57,10 +57,8 @@ pub fn jackpot(conn: &Connection) -> i64 {
         .unwrap_or(0)
 }
 
-fn jackpot_add(conn: &Connection, delta: i64) -> Result<()> {
-    let next = (jackpot(conn) + delta).max(0);
-    kv_set(conn, "jackpot", &next.to_string())
-}
+mod settlement;
+pub(super) use settlement::reconcile;
 
 // ───────────────────────────────────────────────────────── форма сетки
 
@@ -215,7 +213,9 @@ fn match_label(conn: &Connection, tournament_id: i64, match_id: i64) -> Result<O
                     COALESCE((SELECT COUNT(*) FROM match_actions r
                                WHERE r.match_id = m.id AND r.type = 'result'
                                  AND r.winner_id = m.player_b), 0)
-               FROM matches m WHERE m.id = ?1 AND m.tournament_id = ?2",
+               FROM matches m WHERE m.id = ?1 AND m.tournament_id = ?2
+                    AND m.status = 'finished' AND m.is_walkover = 0
+                    AND m.player_a IS NOT NULL AND m.player_b IS NOT NULL",
             params![match_id, tournament_id],
             |r| {
                 Ok((
@@ -291,6 +291,7 @@ fn canonical_shape(conn: &Connection, id: i64, players: usize) -> Result<Vec<Sha
 
 /// Полный взгляд на фонд турнира с данным конфигом.
 pub fn view(conn: &Connection, id: i64, config: &PrizeConfig) -> Result<crate::model::PrizeView> {
+    validate_numbers(config)?;
     let t = tournaments::get(conn, id)?;
     let status = t.status.clone();
 
@@ -324,43 +325,21 @@ pub fn view(conn: &Connection, id: i64, config: &PrizeConfig) -> Result<crate::m
     // состава, а не ошибки конфигурации.
     let ladder_matches = canonical_shape(conn, id, players.len())?;
 
-    // Живые места: выбывшие из сыгранной сетки получают место сразу.
-    if matches.iter().any(|m| m.finished) {
-        let mut losers: Vec<&ShapeMatch> = matches
-            .iter()
-            .filter(|m| {
-                m.finished && m.next_lose.is_none() && m.bracket != "upper" && m.winner_seed.is_some()
-            })
-            .collect();
-        losers.sort_by_key(|m| {
-            (
-                if m.bracket == "grand" { 0 } else { 1 },
-                (m.bracket == "lower") as i64,
-                -m.round,
-                m.slot,
-            )
-        });
-        // Победитель гранд-финала — чемпион, если финал сыгран.
-        let champ = matches
-            .iter()
-            .find(|m| m.bracket == "grand" && m.finished && m.winner_seed.is_some())
-            .and_then(|m| m.winner_seed);
-        if let Some(seed) = champ {
-            if let Some(p) = players.iter().find(|p| p.seed == Some(seed)) {
-                if let Some(sp) = shape_players.iter_mut().find(|sp| sp.player_id == p.player_id) {
-                    sp.place = Some(1);
+    // Место определяет раунд вылета. Ещё не сыгранные матчи тоже занимают
+    // позиции в этом порядке, иначе любой первый выбывший получал бы серебро.
+    if status != "finished" {
+        let mut exits: Vec<_> = matches.iter().filter(|m| m.next_lose.is_none()).collect();
+        exits.sort_by_key(|m| (m.bracket != "grand", -m.round, m.slot));
+        for (index, m) in exits.iter().enumerate() {
+            if let Some(loser) = m.loser_seed() {
+                if let Some(p) = shape_players.iter_mut().find(|p| p.seed == Some(loser)) {
+                    p.place = Some(index as i64 + 2);
                 }
             }
-        }
-        let mut place = 2;
-        for m in &losers {
-            if let Some(loser) = m.loser_seed() {
-                if let Some(p) = players.iter().find(|p| p.seed == Some(loser)) {
-                    if let Some(sp) = shape_players.iter_mut().find(|sp| sp.player_id == p.player_id) {
-                        if sp.place.is_none() {
-                            sp.place = Some(place);
-                            place += 1;
-                        }
+            if m.next_win.is_none() && m.finished {
+                if let Some(seed) = m.winner_seed {
+                    if let Some(p) = shape_players.iter_mut().find(|p| p.seed == Some(seed)) {
+                        p.place = Some(1);
                     }
                 }
             }
@@ -397,25 +376,29 @@ pub fn state(conn: &Connection, id: i64) -> Result<Option<crate::model::PrizeVie
 
 /// Записать конфиг фонда. Идущему турниру — только с аварийной правкой.
 pub fn set_config(conn: &Connection, id: i64, config: &PrizeConfig, emergency: bool) -> Result<()> {
-    let live = tournaments::structural(conn, id, emergency)?;
-    if config.fund < 0 {
-        return Err(AppError::Db("фонд не может быть отрицательным".into()));
-    }
+    super::atomic(conn, || save_config(conn, id, config, emergency))
+}
 
+fn save_config(conn: &Connection, id: i64, config: &PrizeConfig, emergency: bool) -> Result<()> {
+    let live = tournaments::structural(conn, id, emergency)?;
+    let old = tournaments::get(conn, id)?.prize;
+    let mut config = config.clone();
+    // Движение денег контролирует только журнал, даже если фронт прислал
+    // старую копию настроек или организатор выбрал другой пресет.
+    config.jackpot_in = old.as_ref().map_or(0, |c| c.jackpot_in);
+    config.rolled_out = 0;
+    config.best_match_id = old.and_then(|c| c.best_match_id)
+        .filter(|_| config.addons.spectator.is_some());
+    if config.jackpot_in > 0 && (!config.addons.jackpot || config.fund == 0) {
+        return Err(AppError::Other("В фонд уже перенесён джекпот. Сначала верни турнир в черновик".into()));
+    }
+    validate_numbers(&config)?;
+    if live && config.fund > 0 {
+        validate_view(&view(conn, id, &config)?)?;
+    }
     let before = tournaments::snapshot(conn, id)?;
-    let saved = if config.fund == 0 {
-        None
-    } else {
-        Some(config)
-    };
-    let raw = saved
-        .as_ref()
-        .map(|c| serde_json::to_string(c))
-        .transpose()?;
-    conn.execute(
-        "UPDATE tournaments SET prize = ?2 WHERE id = ?1",
-        params![id, raw],
-    )?;
+    let raw = (config.fund != 0).then(|| serde_json::to_string(&config)).transpose()?;
+    conn.execute("UPDATE tournaments SET prize = ?2 WHERE id = ?1", params![id, raw])?;
 
     let note = if config.fund == 0 {
         "призовой фонд снят".to_string()
@@ -426,19 +409,36 @@ pub fn set_config(conn: &Connection, id: i64, config: &PrizeConfig, emergency: b
     Ok(())
 }
 
-/// Галочка новичка: у неё нет своей правки в журнале — на выплаты она влияет
-/// только итогом гонки, а состав не меняет.
 pub fn set_rookie(conn: &Connection, id: i64, player_id: i64, rookie: bool) -> Result<()> {
-    conn.execute(
-        "UPDATE tournament_players SET is_rookie = ?3
-          WHERE tournament_id = ?1 AND player_id = ?2",
-        params![id, player_id, rookie as i64],
-    )?;
-    Ok(())
+    super::atomic(conn, || {
+        if tournaments::status_of(conn, id)? == "finished" {
+            return Err(AppError::Other("Итоги гонки новичков уже подведены".into()));
+        }
+        let before = tournaments::snapshot(conn, id)?;
+        let changed = conn.execute(
+            "UPDATE tournament_players SET is_rookie = ?3
+              WHERE tournament_id = ?1 AND player_id = ?2 AND is_rookie <> ?3",
+            params![id, player_id, rookie],
+        )?;
+        if changed > 0 {
+            tournaments::push_edit(conn, id, "rookie", false, "участие в гонке новичков", before)?;
+        }
+        Ok(())
+    })
 }
 
 /// Отметить лучший матч для зрительского банка.
 pub fn set_best_match(conn: &Connection, id: i64, match_id: Option<i64>) -> Result<()> {
+    super::atomic(conn, || save_best_match(conn, id, match_id))
+}
+
+fn save_best_match(conn: &Connection, id: i64, match_id: Option<i64>) -> Result<()> {
+    tournaments::ensure_local(conn, id)?;
+    if let Some(mid) = match_id {
+        if match_label(conn, id, mid)?.is_none() {
+            return Err(AppError::Other("Для зрительского банка нужен сыгранный матч этого турнира".into()));
+        }
+    }
     let mut t = tournaments::get(conn, id)?;
     let Some(config) = t.prize.as_mut() else {
         return Err(AppError::Db("зрительский банк не задан: фонда нет".into()));
@@ -448,15 +448,43 @@ pub fn set_best_match(conn: &Connection, id: i64, match_id: Option<i64>) -> Resu
             "зрительский банк выключен — отмечать лучший матч не для чего".into(),
         ));
     }
+    if config.best_match_id == match_id {
+        return Ok(());
+    }
+    let before = tournaments::snapshot(conn, id)?;
     config.best_match_id = match_id;
     conn.execute(
         "UPDATE tournaments SET prize = ?2 WHERE id = ?1",
         params![id, serde_json::to_string(&config)?],
     )?;
+    reconcile(conn, id)?;
+    tournaments::push_edit(conn, id, "bestMatch", false, "лучший матч", before)?;
     Ok(())
 }
 
 // ───────────────────────────────────────────────── джекпот и запуск
+
+pub(super) fn validate_numbers(c: &PrizeConfig) -> Result<()> {
+    // Целые рубли должны точно передаваться в JS и умножаться на проценты
+    // без переполнения. Проверяем и предпросмотр до первого расчёта.
+    let money = |x: i64| (0..=9_007_199_254_740_991).contains(&x);
+    let valid = money(c.fund) && money(c.jackpot_in) && money(c.rolled_out)
+        && money(c.fund + c.jackpot_in)
+        && money(c.addons.rookie_race.unwrap_or(0)) && money(c.addons.spectator.unwrap_or(0))
+        && c.addons.bounty.as_ref().is_none_or(|b| {
+            b.amounts.iter().all(|&x| money(x))
+                && b.amounts.iter().map(|&x| x as i128).sum::<i128>() <= 9_007_199_254_740_991
+        })
+        && c.addons.match_payments.as_ref().is_none_or(|p| money(p.amount)
+            && (100..=400).contains(&p.growth) && (0..=100).contains(&p.lower_discount))
+        && c.engine.shares.iter().all(|s| (0..=100).contains(s))
+        && (0..=100).contains(&c.engine.lower_discount)
+        && (c.engine.kind != "matches" || (100..=400).contains(&c.engine.growth));
+    if !valid {
+        return Err(AppError::Other("Проверь суммы, проценты и множители призового фонда".into()));
+    }
+    Ok(())
+}
 
 /// Строгая проверка перед стартом: сломанная лестница не даёт запустить
 /// турнир, ошибки конфигурации — тем более.
@@ -465,7 +493,10 @@ pub fn ensure_startable(conn: &Connection, id: i64) -> Result<()> {
     let Some(config) = &t.prize else {
         return Ok(());
     };
-    let v = view(conn, id, config)?;
+    validate_view(&view(conn, id, config)?)
+}
+
+fn validate_view(v: &crate::model::PrizeView) -> Result<()> {
     if !v.problems.is_empty() {
         return Err(AppError::Db(v.problems.join("; ")));
     }
@@ -487,7 +518,7 @@ pub fn carry_jackpot(conn: &Connection, id: i64) -> Result<()> {
     if !config.addons.jackpot || config.jackpot_in > 0 {
         return Ok(());
     }
-    let amount = jackpot(conn);
+    let amount = settlement::balance(conn)?;
     if amount <= 0 {
         return Ok(());
     }
@@ -496,47 +527,18 @@ pub fn carry_jackpot(conn: &Connection, id: i64) -> Result<()> {
         "UPDATE tournaments SET prize = ?2 WHERE id = ?1",
         params![id, serde_json::to_string(&config)?],
     )?;
-    jackpot_add(conn, -amount)?;
-    Ok(())
+    reconcile(conn, id)
 }
 
-/// Остаток фонда уезжает в джекпот следующего турнира.
-pub fn roll_jackpot(conn: &Connection, id: i64) -> Result<()> {
-    let mut t = tournaments::get(conn, id)?;
-    let Some(config) = t.prize.as_mut() else {
-        return Ok(());
-    };
-    if !config.addons.jackpot || config.rolled_out != 0 {
-        return Ok(());
+pub(super) fn return_carry(conn: &Connection, id: i64) -> Result<()> {
+    if let Some(mut config) = tournaments::get(conn, id)?.prize {
+        if config.jackpot_in != 0 {
+            config.jackpot_in = 0;
+            conn.execute("UPDATE tournaments SET prize = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&config)?])?;
+            reconcile(conn, id)?;
+        }
     }
-    let Some(v) = state(conn, id)? else {
-        return Ok(());
-    };
-    let rolled = v.remainder.max(0);
-    config.rolled_out = rolled;
-    conn.execute(
-        "UPDATE tournaments SET prize = ?2 WHERE id = ?1",
-        params![id, serde_json::to_string(&config)?],
-    )?;
-    jackpot_add(conn, rolled)?;
-    Ok(())
-}
-
-/// Возврат турнира в игру возвращает и его вклад в джекпот.
-pub fn unroll_jackpot(conn: &Connection, id: i64) -> Result<()> {
-    let mut t = tournaments::get(conn, id)?;
-    let Some(config) = t.prize.as_mut() else {
-        return Ok(());
-    };
-    if config.rolled_out == 0 {
-        return Ok(());
-    }
-    jackpot_add(conn, -config.rolled_out)?;
-    config.rolled_out = 0;
-    conn.execute(
-        "UPDATE tournaments SET prize = ?2 WHERE id = ?1",
-        params![id, serde_json::to_string(&config)?],
-    )?;
     Ok(())
 }
 
